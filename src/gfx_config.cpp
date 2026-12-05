@@ -1,0 +1,186 @@
+#include "gfx_config.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+
+namespace swa::gfx {
+
+namespace {
+
+constexpr const char* kPath = "swa_graphics.cfg";
+
+const char* const kOnOff[] = {"Off", "On"};
+const char* const kMipmaps[] = {"Off", "Game", "Game + Generated"};
+const char* const kCull[] = {"Off", "On", "On (flipped)"};
+const char* const kNearClip[] = {"Depth Clamp", "Clip"};
+const char* const kAniso[] = {"Off", "2x", "4x", "8x", "16x"};
+const char* const kTonemap[] = {"Off", "ACES"};
+const char* const kMsaa[] = {"Off", "2x", "4x", "8x"};
+
+const std::vector<OptionDesc> kOptions = {
+    {"fog", "Fog", "Distance fog drawn by the game.", kTabGx, &GfxConfig::fog, 0, 1, 1, kOnOff, nullptr},
+    {"lines_points", "Lines & Points", "Draws the game's line and point effects (trails, sparks).", kTabGx,
+     &GfxConfig::lines_points, 0, 1, 1, kOnOff, nullptr},
+    {"mipmaps", "Mipmaps", "Game: mip levels stored with the textures. Generated: also for textures without.", kTabGx,
+     &GfxConfig::mipmaps, 0, 2, 1, kMipmaps, nullptr},
+    {"indirect", "Indirect Textures", "Distortion of water, heat haze and glass.", kTabGx,
+     &GfxConfig::indirect, 0, 1, 1, kOnOff, nullptr},
+    {"cull", "Face Culling", "Experimental: hides the back faces of models.", kTabGx, &GfxConfig::cull,
+     0, 2, 1, kCull, nullptr},
+    {"near_clip", "Near Plane", "Clip removes geometry in front of the camera's near plane, as the Wii does.", kTabGx,
+     &GfxConfig::near_clip, 0, 1, 1, kNearClip, nullptr},
+    {"efb_scale", "Internal Resolution", "Rendering resolution as a multiple of the Wii's 640x528.", kTabHd,
+     &GfxConfig::efb_scale, 1, 6, 1, nullptr, "%dx"},
+    {"msaa", "MSAA", "Multisample anti-aliasing of the rendered geometry.", kTabHd, &GfxConfig::msaa, 0, 3, 1, kMsaa,
+     nullptr},
+    {"anisotropy", "Anisotropic Filtering", "Sharper textures at grazing angles.", kTabHd, &GfxConfig::anisotropy, 0, 4,
+     1, kAniso, nullptr},
+    {"fxaa", "FXAA", "Fast anti-aliasing applied to the final image.", kTabHd, &GfxConfig::fxaa, 0, 1, 1, kOnOff,
+     nullptr},
+    {"hd_textures", "HD Texture Pack", "Replaces game textures by textures/<hash>.png when present.", kTabHd,
+     &GfxConfig::hd_textures, 0, 1, 1, kOnOff, nullptr},
+    {"dump_textures", "Dump Textures", "Writes every new game texture to textures/dump/ (to make packs).",
+     kTabHd, &GfxConfig::dump_textures, 0, 1, 1, kOnOff, nullptr},
+    {"bloom", "Bloom", "Glow around bright areas.", kTabPost, &GfxConfig::bloom, 0, 1, 1, kOnOff, nullptr},
+    {"bloom_strength", "Bloom Strength", "Intensity of the glow.", kTabPost, &GfxConfig::bloom_strength, 0, 200, 10,
+     nullptr, "%d%%"},
+    {"bloom_threshold", "Bloom Threshold", "Brightness from which an area glows.", kTabPost,
+     &GfxConfig::bloom_threshold, 0, 100, 5, nullptr, "%d%%"},
+    {"ssao", "Ambient Occlusion", "Soft shadows in creases and contact areas.", kTabPost,
+     &GfxConfig::ssao, 0, 1, 1, kOnOff, nullptr},
+    {"ssao_strength", "Ambient Occlusion Strength", "Darkness of the ambient occlusion.", kTabPost,
+     &GfxConfig::ssao_strength, 0, 200, 10, nullptr, "%d%%"},
+    {"radial_blur", "Radial Blur", "Speed blur towards the edges of the screen.", kTabPost, &GfxConfig::radial_blur, 0,
+     1, 1, kOnOff, nullptr},
+    {"radial_strength", "Radial Blur Strength", "Length of the speed blur.", kTabPost, &GfxConfig::radial_strength, 0,
+     100, 10, nullptr, "%d%%"},
+    {"tonemap", "Tone Mapping", "ACES filmic curve (more contrast, softer highlights).", kTabPost, &GfxConfig::tonemap,
+     0, 1, 1, kTonemap, nullptr},
+    {"exposure", "Exposure", "Brightness before tone mapping.", kTabPost, &GfxConfig::exposure, 50, 200, 5, nullptr,
+     "%d%%"},
+    {"gamma", "Gamma", "Display gamma (100% = unchanged, higher = brighter).", kTabPost, &GfxConfig::gamma,
+     50, 200, 5, nullptr, "%d%%"},
+    {"saturation", "Saturation", "Color saturation.", kTabPost, &GfxConfig::saturation, 0, 200, 10, nullptr, "%d%%"},
+};
+
+std::mutex g_mutex;
+GfxConfig g_cfg;   // current values (env overrides included)
+GfxConfig g_file;  // values written to the file (env overrides excluded)
+bool g_locked[64] = {};
+std::atomic<uint64_t> g_version{1};
+std::once_flag g_loaded;
+
+std::string env_name(const OptionDesc& o) {
+    std::string n = "SWA_";
+    for (const char* p = o.key; *p; ++p) n += char(std::toupper(static_cast<unsigned char>(*p)));
+    return n;
+}
+
+int clamp_value(const OptionDesc& o, int v) { return std::clamp(v, o.min, o.max); }
+
+void save_locked() {
+    std::ofstream f(kPath);
+    if (!f) {
+        std::cerr << "[Gfx] cannot write " << kPath << "\n";
+        return;
+    }
+    f << "# Sonic Unleashed (Wii) Recompiled - graphics settings (Graphics Settings menu: F1 or L3+R3)\n";
+    for (const OptionDesc& o : kOptions) f << o.key << " = " << g_file.*o.field << "\n";
+}
+
+void load() {
+    std::lock_guard lk(g_mutex);
+    if (std::ifstream f(kPath); f) {
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = line.substr(0, eq);
+            key.erase(key.find_last_not_of(" \t") + 1);
+            const int value = std::atoi(line.c_str() + eq + 1);
+            for (const OptionDesc& o : kOptions)
+                if (key == o.key) g_file.*o.field = clamp_value(o, value);
+        }
+    }
+    g_cfg = g_file;
+    for (size_t i = 0; i < kOptions.size(); ++i) {
+        const OptionDesc& o = kOptions[i];
+        if (const char* e = std::getenv(env_name(o).c_str()); e && *e) {
+            g_cfg.*o.field = clamp_value(o, std::atoi(e));
+            g_locked[i] = true;
+        }
+    }
+    if (std::getenv("SWA_CULL_FLIP") && g_cfg.cull == 1) g_cfg.cull = 2;  // legacy SWA_CULL_FLIP
+    std::cout << "[Gfx] settings loaded from " << kPath << " (Graphics Settings menu: F1 or L3+R3)\n";
+}
+
+void ensure_loaded() { std::call_once(g_loaded, load); }
+
+size_t index_of(const OptionDesc& o) { return size_t(&o - kOptions.data()); }
+
+}  // namespace
+
+const std::vector<OptionDesc>& options() { return kOptions; }
+
+const char* tab_name(int tab) {
+    static const char* const names[kTabCount] = {"GX Fidelity", "HD", "Post-Processing"};
+    return tab >= 0 && tab < kTabCount ? names[tab] : "";
+}
+
+GfxConfig get() {
+    ensure_loaded();
+    std::lock_guard lk(g_mutex);
+    return g_cfg;
+}
+
+uint64_t version() {
+    ensure_loaded();
+    return g_version.load(std::memory_order_acquire);
+}
+
+bool locked(const OptionDesc& o) {
+    ensure_loaded();
+    const size_t i = index_of(o);
+    return i < kOptions.size() && g_locked[i];
+}
+
+void set(const OptionDesc& o, int value) {
+    ensure_loaded();
+    if (locked(o)) return;
+    std::lock_guard lk(g_mutex);
+    value = clamp_value(o, value);
+    if (g_cfg.*o.field == value) return;
+    g_cfg.*o.field = value;
+    g_file.*o.field = value;
+    save_locked();
+    g_version.fetch_add(1, std::memory_order_release);
+}
+
+void reset_defaults() {
+    ensure_loaded();
+    std::lock_guard lk(g_mutex);
+    const GfxConfig def;
+    for (size_t i = 0; i < kOptions.size(); ++i) {
+        const OptionDesc& o = kOptions[i];
+        g_file.*o.field = def.*o.field;
+        if (!g_locked[i]) g_cfg.*o.field = def.*o.field;
+    }
+    save_locked();
+    g_version.fetch_add(1, std::memory_order_release);
+}
+
+void format_value(const OptionDesc& o, int value, char* out, int size) {
+    if (o.names) std::snprintf(out, size_t(size), "%s", o.names[clamp_value(o, value) - o.min]);
+    else std::snprintf(out, size_t(size), o.fmt ? o.fmt : "%d", value);
+}
+
+}  // namespace swa::gfx

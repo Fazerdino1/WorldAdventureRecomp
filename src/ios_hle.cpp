@@ -5,6 +5,7 @@
 #include "sdk_hle.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -124,11 +125,18 @@ public:
     }
 
     bool read(uint8_t* dst, uint64_t off, uint32_t len) {
-        std::memset(dst, 0, len);
         const uint64_t end = off + len;
         auto it = std::upper_bound(extents_.begin(), extents_.end(), off,
                                    [](uint64_t o, const Extent& e) { return o < e.off; });
         if (it != extents_.begin()) --it;
+        if (it != extents_.end() && it->off <= off && end <= it->off + it->size) {
+            std::ifstream& f = open(it->path);
+            f.clear();
+            f.seekg(static_cast<std::streamoff>(off - it->off));
+            f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
+            return true;
+        }
+        std::memset(dst, 0, len);
         bool any = false;
         for (; it != extents_.end() && it->off < end; ++it) {
             const uint64_t lo = std::max(off, it->off);
@@ -166,23 +174,37 @@ private:
         if (!ec) extents_.push_back({off, size, path});
     }
     std::ifstream& open(const std::string& path) {
-        if (path != cached_path_) {
-            // The stage HUD tells which character is played (gamepad A means double jump for the Werehog)
-            if (path.find("/cockpit_evil.") != std::string::npos) gxgl::set_werehog(true);
-            else if (path.find("/cockpit_sonic.") != std::string::npos || path.find("/cockpit_ssonic.") != std::string::npos)
-                gxgl::set_werehog(false);
-            cached_.close();
-            cached_.open(path, std::ios::binary);
-            cached_path_ = path;
+        ++open_tick_;
+        size_t lru = 0;
+        for (size_t i = 0; i < open_cache_.size(); ++i) {
+            if (open_cache_[i].path == path) {
+                open_cache_[i].used = open_tick_;
+                return open_cache_[i].stream;
+            }
+            if (open_cache_[i].used < open_cache_[lru].used) lru = i;
         }
-        return cached_;
+        // The stage folder tells which character is played: stage0xx day (Sonic), stage1xx night (Werehog)
+        if (const size_t at = path.find("/load_main_game/stage"); at != std::string::npos && at + 21 < path.size())
+            gxgl::set_werehog(path[at + 21] == '1', path.substr(at + 16));
+        auto& slot = open_cache_[lru];
+        slot.stream.close();
+        slot.stream.open(path, std::ios::binary);
+        slot.path = path;
+        slot.used = open_tick_;
+        return slot.stream;
     }
+
+    struct OpenSlot {
+        std::string path;
+        std::ifstream stream;
+        uint64_t used = 0;
+    };
 
     std::string dir_;
     std::vector<uint8_t> boot_, tmd_;
     std::vector<Extent> extents_;
-    std::ifstream cached_;
-    std::string cached_path_;
+    std::array<OpenSlot, 8> open_cache_{};
+    uint64_t open_tick_ = 0;
 };
 
 Disc g_disc;

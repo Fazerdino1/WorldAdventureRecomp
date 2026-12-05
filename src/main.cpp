@@ -7,6 +7,7 @@
 #include "ppc_context.hpp"
 #include "rso_loader.hpp"
 #include "sdk_hle.hpp"
+#include "ui_game_assets.hpp"
 
 #include <cassert>
 #include <cstdlib>
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
             data_dir = argv[i];
         }
     }
+    swa::ui::set_game_data_dir(data_dir);  // game textures used by the Graphics Settings menu
     const std::string dol_path = data_dir + "/sys/main.dol";
     const std::string sel_path = data_dir + "/files/ProjectSWA_R.sel";
     const std::string rso_path = data_dir + "/files/moduleA.rso";
@@ -203,7 +205,17 @@ int main(int argc, char** argv) {
     try {
         swa::swa_call(ctx, mem, dol.entry_point);
     } catch (const std::exception& e) {
-        std::cout << "  [Stopped at unmapped access] " << e.what() << "\n";
+        std::cout << "  [Stopped at unmapped access] " << e.what() << " (ctr=0x" << std::hex << ctx.ctr << " lr=0x" << ctx.lr
+                  << " r3=0x" << ctx.r[3] << " sp=0x" << ctx.r[1];
+        uint32_t sp = ctx.r[1];
+        for (int i = 0; i < 8 && mem.translate(sp, 8); ++i) {
+            const uint32_t next_sp = mem.read32(sp);
+            if (next_sp <= sp || !mem.translate(next_sp, 8)) break;
+            std::cout << " <- 0x" << mem.read32(next_sp + 4u);
+            sp = next_sp;
+        }
+        std::cout << std::dec << ")\n" << std::flush;
+        std::_Exit(1);
     }
 
     return 0;

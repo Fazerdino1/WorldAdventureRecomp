@@ -5,6 +5,7 @@
 #include "gx_gl.hpp"
 #include "os_sched.hpp"
 #include "rso_runtime.hpp"
+#include "ui_graphics_menu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -180,8 +182,162 @@ void hle_airdrag_guard(PPCContext& ctx, WiiMemory& mem) {
     ctx.ps1[1] = 0.0f;
 }
 
+// 0x80020868 Daytime Sonic eKEYATTACH constructor:
+// Patch the Classic Controller table in RAM (0x80705BA0 + 616, 22 x 28 bytes) to match the
+// PS3 / Xbox 360 layout (with Boost on LT + X) without affecting menus or Werehog controls.
+RecompFunc g_lifted_day_sonic_key_attach = nullptr;
+
+void hle_day_sonic_key_attach(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t kTable = 0x80705BA0u + 616u;  // Classic Controller table for Daytime Sonic
+    constexpr uint32_t kA = 0x0010u, kB = 0x0020u, kX = 0x0040u, kY = 0x0080u;
+    constexpr uint32_t kR = 0x0200u, kZL = 0x0400u, kZR = 0x0800u;
+    const auto set1 = [&](uint32_t idx, uint32_t b1) {
+        const uint32_t e = kTable + idx * 28u;
+        mem.write32(e + 8u, 0x01000000u);
+        mem.write32(e + 12u, b1);
+        mem.write32(e + 16u, 0u);
+    };
+    const auto set2 = [&](uint32_t idx, uint32_t b1, uint32_t b2) {
+        const uint32_t e = kTable + idx * 28u;
+        mem.write32(e + 8u, 0x02010000u);  // 2 buttons OR-ed
+        mem.write32(e + 12u, b1);
+        mem.write32(e + 16u, b2);
+    };
+    set2(0, kB, kZR);    // Slide / Crouch: B or RT
+    set1(1, kA);         // Jump: A
+    set2(2, kZL, kX);    // Boost (ground): LT or X
+    set2(3, kZL, kX);    // Air Boost: LT or X
+    set2(4, kA, kX);     // Homing Attack / Air Action: A or X
+    set2(5, kZL, kX);    // Boost (water / rail): LT or X
+    set2(6, kB, kZR);    // Drift: B or RT
+    set2(7, kB, kZR);    // Stomp: B or RT
+    // [8]=LB Quick Step Left, [9]=RB Quick Step Right (already PS3/360)
+    set2(14, kA, kX);    // Homing Attack trigger: A or X
+    set2(16, kB, kZR);   // Secondary slide/stomp: B or RT
+    // [17..20] QTE face buttons kept intact
+    set2(21, kY, kR);    // Light Speed Dash / Context: Y or RB
+    g_lifted_day_sonic_key_attach(ctx, mem);
+}
+
+// 0x801BC78C Werehog input / double-tap detector(blk, ...):
+// Drives native DashRun (state 2, mode 1) directly from RT/LShift without hijacking the left stick.
+RecompFunc g_lifted_werehog_input = nullptr;
+
+void hle_werehog_input(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t blk = ctx.r[3];
+    g_lifted_werehog_input(ctx, mem);
+    gxgl::set_werehog(true, "EvilSonic");
+    // Guard against out-of-bounds reads past the 8-entry blk+144 angle history in L_801BE148
+    // when r30 > 8 (e.g. high frame-scale): blk+176[8..31] must stay >= 0x10000 to be skipped.
+    for (uint32_t i = 8u; i < 32u; ++i) {
+        mem.write32(blk + 176u + i * 4u, 0x00020000u);
+    }
+    static bool rt_dashing = false;
+    const bool dash_held = gxgl::werehog_dash_held();
+    const uint32_t state = mem.read32(blk + 4u);
+    uint32_t tilted = mem.read32(blk + 44u);
+    const uint8_t mode = mem.read8(blk + 79u);
+    // Lower the stick threshold while holding RT (0.30 vs native DoubleClickLen 0.60);
+    // sub_801BC78C zeroes blk+92 when input is locked.
+    if (dash_held && tilted == 0u && mem.read_f32(blk + 92u) > 0.09f) {
+        mem.write32(blk + 44u, 1u);
+        tilted = 1u;
+    }
+    if (dash_held && tilted != 0u) {
+        if (state != 2u || mode != 1u) {
+            mem.write32(blk + 48u, 1u);  // native double_tap flag -> sub_801CA360 enters DashRun
+        }
+        rt_dashing = true;
+    } else if (rt_dashing) {
+        // Releasing RT while still running drops smoothly from all-fours DashRun back to upright run
+        if (!dash_held && state == 2u && mode == 1u && mem.read32(blk + 8u) != 10u) {
+            mem.write8(blk + 79u, 0u);
+        }
+        rt_dashing = false;
+    }
+}
+
 // --- SWA_ANIM_PROBE=1: once per second, ranges of the scale / quaternion values the nn animation code
 // builds bone matrices from (diagnosis of broken Werehog animations) ---
+// SWA_DASH_PROBE: Werehog dash state block at player+2800 (see etat.md): +4 state (2 = dash),
+// +8 substate (10 = brake), +0x14 neutral frames, +0x2C tilted, +0x30 double tap, +0x4F mode
+RecompFunc g_lifted_player_input = nullptr;  // 0x80199390 player input update(player)
+float g_fed_lx = 0.0f, g_fed_ly = 0.0f;      // left stick last given to the game
+
+void hle_probe_player_input(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t blk = ctx.r[3] + 2800u;
+    g_lifted_player_input(ctx, mem);
+    static uint32_t last_state = ~0u, last_sub = ~0u, last_mode = ~0u;
+    const uint32_t state = mem.read32(blk + 4u), sub = mem.read32(blk + 8u), mode = mem.read8(blk + 0x4Fu);
+    if (state == last_state && sub == last_sub && mode == last_mode) return;
+    last_state = state;
+    last_sub = sub;
+    last_mode = mode;
+    std::printf("[Dash] state %u sub %u mode %u neutral %u tilted %u tap %u | stick (%.2f, %.2f) len %.2f\n", state, sub, mode,
+                mem.read32(blk + 0x14u), mem.read8(blk + 0x2Cu), mem.read8(blk + 0x30u), g_fed_lx, g_fed_ly,
+                std::sqrt(g_fed_lx * g_fed_lx + g_fed_ly * g_fed_ly));
+    std::fflush(stdout);
+}
+
+// 0x801BDAC8 dash update(state, player): for DashRun (state+0x4F = 1) it brakes (state+8 = 10) when
+// player+1040 != 0 and *(player+10000+84) < 0, or when player+5508 < 0, player+5504 < 0.1 and state+324 < 0
+RecompFunc g_lifted_dash_update = nullptr;
+bool g_dash_probe = false;
+
+void hle_werehog_dash_update(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t st = ctx.r[3], pl = ctx.r[4];
+    const uint32_t before = mem.read32(st + 8u);
+    const bool dash_held = gxgl::werehog_dash_held();
+    const uint8_t mode = mem.read8(st + 79u);
+    const uint32_t tilted = mem.read32(st + 44u);
+
+    bool suppress_reversal = false;
+    uint32_t saved_frames = 0;
+    if (dash_held && mode == 1u && tilted != 0u) {
+        if (before == 10u) {
+            mem.write32(st + 8u, 0u);
+            mem.write32(st + 20u, 0u);
+        }
+        saved_frames = mem.read32(st + 12u);
+        mem.write32(st + 12u, 0u);  // suppress L_801BE0EC reversal check while holding RT + stick
+        suppress_reversal = true;
+    }
+
+    // Per-frame trail before the call: neutral counter st+20 (brake when > 5), tilted flag st+44
+    struct Frame { uint32_t sub, counter, tilted, frames; float lx, ly; };
+    static Frame trail[12];
+    static uint32_t trail_n = 0;
+    if (g_dash_probe) {
+        trail[trail_n++ % 12] = {before, mem.read32(st + 20u), mem.read32(st + 44u),
+                                 suppress_reversal ? saved_frames : mem.read32(st + 12u), g_fed_lx, g_fed_ly};
+    }
+
+    g_lifted_dash_update(ctx, mem);
+
+    if (suppress_reversal && mem.read32(st + 4u) == 2u) {
+        mem.write32(st + 12u, saved_frames);
+    }
+
+    if (!g_dash_probe || before == 10u || mem.read32(st + 8u) != 10u) return;
+    for (uint32_t k = trail_n > 12u ? trail_n - 12u : 0u; k < trail_n; ++k) {
+        const Frame& f = trail[k % 12];
+        std::printf("[Dash]   before: sub %u counter %u tilted %u frames %u stick (%.2f, %.2f)\n", f.sub, f.counter, f.tilted,
+                    f.frames, f.lx, f.ly);
+    }
+    std::printf("[Dash]   after:  counter %u tilted %u\n", mem.read32(st + 20u), mem.read32(st + 44u));
+    const uint8_t flag = mem.read8(pl + 1040u);
+    std::printf("[Dash] BRAKE mode %u | p+1040 %u p+10084 %d | p+5508 %d p+5504 %.3f st+324 %.3f | stick (%.2f, %.2f)\n",
+                mem.read8(st + 0x4Fu), flag, flag ? int32_t(mem.read32(pl + 10084u)) : 0, int32_t(mem.read32(pl + 5508u)),
+                mem.read_f32(pl + 5504u), mem.read_f32(st + 324u), g_fed_lx, g_fed_ly);
+    // Reversal test (0x801BE0EC): frames st+12 >= 8, current angle st+140 vs history st+144[i] where
+    // st+176[i] >= 0x10000, brake if the difference is within 180 deg +- DashToBrakeAngle
+    std::printf("[Dash]   frames %d angle %04X history", int32_t(mem.read32(st + 12u)), mem.read32(st + 140u) & 0xFFFFu);
+    for (uint32_t i = 0; i < 8u; ++i)
+        std::printf(" %04X/%X", mem.read32(st + 144u + i * 4u) & 0xFFFFu, mem.read32(st + 176u + i * 4u));
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
 RecompFunc g_lifted_nn_scale = nullptr;       // 0x804ABC94 nnScaleMatrix(dst, src, sx, sy, sz)
 RecompFunc g_lifted_nn_make_scale = nullptr;  // 0x804AB8EC nnMakeScaleMatrix(dst, sx, sy, sz)
 RecompFunc g_lifted_nn_quat_mtx = nullptr;    // 0x804ABB6C nnMakeQuaternionMatrix(dst, quat)
@@ -249,6 +405,19 @@ void hle_set_frame_rate(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_set_frame_rate(ctx, mem);
 }
 
+// CameraMotion::SetSpeed (0x801F22C8): sub_802D4F3C passes cmd->Speed * frame_scale, and
+// sub_801F1A28 multiplies by clamp(frame_scale * 0.5, 0, 1) again, halving camera speed at 60 FPS.
+RecompFunc g_lifted_cam_motion_speed = nullptr;
+
+void hle_cam_motion_speed(PPCContext& ctx, WiiMemory& mem) {
+    const float fs = mem.read_f32(ctx.r[13] + uint32_t(-32496));
+    if (fs > 0.0f && fs < 1.99f) {
+        ctx.f[1] = float(ctx.f[1] * (2.0 / double(fs)));
+        ctx.ps1[1] = float(ctx.f[1]);
+    }
+    g_lifted_cam_motion_speed(ctx, mem);
+}
+
 // CONF_GetEuRGB60: PAL60 enabled, so the game uses a 60 Hz refresh instead of 50 Hz
 void hle_conf_get_eurgb60(PPCContext& ctx, WiiMemory&) { ctx.r[3] = 1u; }
 
@@ -272,6 +441,16 @@ void hle_vi_flush(PPCContext&, WiiMemory&) {}
 
 void hle_dvd_get_drive_status(PPCContext& ctx, WiiMemory&) {
     ctx.r[3] = 0u;  // DVD_STATE_END (ready)
+}
+
+// Host memory is coherent: cache flush/invalidate loops are no-ops; DCZeroRange zeros 32-byte lines in bulk
+void hle_cache_nop(PPCContext&, WiiMemory&) {}
+
+void hle_dc_zero_range(PPCContext& ctx, WiiMemory& mem) {
+    if (ctx.r[4] == 0u) return;
+    const uint32_t start = ctx.r[3] & ~31u;
+    const uint32_t lines = (ctx.r[4] + (ctx.r[3] & 31u) + 31u) >> 5;
+    mem.zero_bytes(start, lines * 32u);
 }
 
 void hle_construct_array(PPCContext& ctx, WiiMemory& mem) {
@@ -377,12 +556,25 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         sx = file_sx;
         sy = file_sy;
     }
-    const bool shake = gxgl::wpad_shake();
-    const bool nshake = gxgl::wpad_nunchuk_shake();
+    // Graphics Settings menu open (F1 / L3+R3): the game sees nothing pressed
+    const bool menu = gxgl::input_captured();
+    if (menu) {
+        hold = 0;
+        sx = sy = 0;
+    }
+    // A gamepad is offered as a Classic Controller: every action has a real button, no motion needed
+    const bool classic = gxgl::classic_mode();
+    const bool shake = !classic && !menu && gxgl::wpad_shake();
+    const bool nshake = !classic && !menu && gxgl::wpad_nunchuk_shake();
+    const gxgl::ClassicState cl = classic && !menu ? gxgl::wpad_classic() : gxgl::ClassicState{};
+    if (classic && !input_file && script.empty()) hold = 0;  // keep scripted/file test input intact
+    ensure_wpad_cbs(mem);
+    mem.write8(mem.read32(0x8080F050u) + 2241u, classic ? 2u : 1u);  // devType
 
     mem.zero_bytes(buf, 0x84u);
     // Edges are computed once per video frame so every KPADRead of that frame sees the same press
     static uint32_t edge_frame = ~0u, trig = 0, release = 0, frame_hold = 0;
+    static uint32_t cl_prev = 0, cl_trig = 0, cl_release = 0, cl_hold = 0;
     const uint32_t vi_frame = mem.read32(0x8086F90Cu);  // __VIRetraceCount (r13 - 4212)
     if (vi_frame != edge_frame) {
         edge_frame = vi_frame;
@@ -390,6 +582,9 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         release = prev & ~hold;
         prev = hold;
         frame_hold = hold;
+        cl_trig = cl.hold & ~cl_prev;
+        cl_release = cl_prev & ~cl.hold;
+        cl_prev = cl_hold = cl.hold;
     }
     mem.write32(buf + 0x00u, frame_hold);
     mem.write32(buf + 0x04u, trig);
@@ -406,7 +601,7 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         py = file_py;
         aimed = true;
     } else {
-        aimed = gxgl::wpad_pointer(px, py);
+        aimed = !menu && gxgl::wpad_pointer(px, py);
     }
     if (!aimed) px = py = 2.0f;  // off screen
     mem.write_f32(buf + 0x20u, px);  // pos
@@ -414,14 +609,30 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
     mem.write_f32(buf + 0x34u, 1.0f);   // horizon
     mem.write_f32(buf + 0x48u, 1.0f);   // dist
     mem.write_f32(buf + 0x54u, 1.0f);   // acc_vertical
-    mem.write8(buf + 0x5Cu, 1u);        // dev_type: WPAD_DEV_FREESTYLE (Nunchuk)
     mem.write8(buf + 0x5Du, 0u);        // wpad_err: none
     mem.write8(buf + 0x5Eu, aimed ? 2u : 0u);  // dpd_valid_fg
-    mem.write8(buf + 0x5Fu, 4u);        // data_format: WPAD_FMT_FREESTYLE_ACC
-    mem.write_f32(buf + 0x60u, sx);     // Nunchuk stick
-    mem.write_f32(buf + 0x64u, sy);
-    mem.write_f32(buf + 0x6Cu, -1.0f);  // Nunchuk acc
-    mem.write_f32(buf + 0x74u, 1.0f);
+    if (classic) {
+        mem.write8(buf + 0x5Cu, 2u);     // dev_type: WPAD_DEV_CLASSIC
+        mem.write8(buf + 0x5Fu, 7u);     // data_format: WPAD_FMT_CLASSIC_ACC
+        mem.write32(buf + 0x60u, cl_hold);  // ex_status.cl
+        mem.write32(buf + 0x64u, cl_trig);
+        mem.write32(buf + 0x68u, cl_release);
+        mem.write_f32(buf + 0x6Cu, cl.lx);
+        mem.write_f32(buf + 0x70u, cl.ly);
+        g_fed_lx = cl.lx;
+        g_fed_ly = cl.ly;
+        mem.write_f32(buf + 0x74u, cl.rx);
+        mem.write_f32(buf + 0x78u, cl.ry);
+        mem.write_f32(buf + 0x7Cu, cl.lt);
+        mem.write_f32(buf + 0x80u, cl.rt);
+    } else {
+        mem.write8(buf + 0x5Cu, 1u);        // dev_type: WPAD_DEV_FREESTYLE (Nunchuk)
+        mem.write8(buf + 0x5Fu, 4u);        // data_format: WPAD_FMT_FREESTYLE_ACC
+        mem.write_f32(buf + 0x60u, sx);     // Nunchuk stick
+        mem.write_f32(buf + 0x64u, sy);
+        mem.write_f32(buf + 0x6Cu, -1.0f);  // Nunchuk acc
+        mem.write_f32(buf + 0x74u, 1.0f);
+    }
 
     // A real Wii Remote reports at 200 Hz and KPADRead returns every sample since the last call (newest
     // first): the game detects a shake from that stream, so emit as many samples as the elapsed time
@@ -441,6 +652,10 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
             mem.write_bytes(sb, mem.translate(buf, 0x84u), 0x84u);
             mem.write32(sb + 0x04u, 0u);  // a press/release edge belongs to the newest sample only
             mem.write32(sb + 0x08u, 0u);
+            if (classic) {
+                mem.write32(sb + 0x64u, 0u);
+                mem.write32(sb + 0x68u, 0u);
+            }
         }
         const float t = float(sample_no - k) / 200.0f;
         const float w = 2.0f * 3.14159265f * 6.0f * t;
@@ -454,6 +669,7 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         mem.write_f32(sb + 0x18u, mag);                       // acc_value
         mem.write_f32(sb + 0x1Cu, std::fabs(mag - prev_mag));  // acc_speed
         if (k == 0) prev_mag = mag;
+        if (classic) continue;
         // Nunchuk acceleration (ex_status.fs.acc / acc_value / acc_speed), same swing when shaken
         const float nx = nshake ? 3.0f * std::sin(w + 0.4f) : 0.0f;
         const float ny = nshake ? -1.0f + 2.5f * std::sin(w + 1.2f) : -1.0f;
@@ -477,7 +693,7 @@ void hle_wpad_probe(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t chan = ctx.r[3];
     const uint32_t type_ptr = ctx.r[4];
     if (chan == 0u) {
-        if (type_ptr) mem.write32(type_ptr, 1u);  // WPAD_DEV_FREESTYLE (Wiimote + Nunchuk)
+        if (type_ptr) mem.write32(type_ptr, gxgl::classic_mode() ? 2u : 1u);  // WPAD_DEV_CLASSIC / FREESTYLE
         ctx.r[3] = 0u;  // WPAD_ERR_NONE
     } else {
         if (type_ptr) mem.write32(type_ptr, 0xFDu);  // WPAD_DEV_NOT_FOUND
@@ -670,7 +886,141 @@ void swa_register_func(uint32_t vaddr, RecompFunc fn) {
     if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) flat_table()[(vaddr - kFlatBase) >> 2] = fn;
 }
 
+// Native HLE for hot libc memory/string functions (with lifted fallback for MMIO/gather-pipe/cross-region)
+RecompFunc g_lifted_memcpy = nullptr;
+RecompFunc g_lifted_memset = nullptr;
+RecompFunc g_lifted_memmove = nullptr;
+RecompFunc g_lifted_memcmp = nullptr;
+RecompFunc g_lifted_strlen = nullptr;
+RecompFunc g_lifted_strcmp = nullptr;
+RecompFunc g_lifted_strncmp = nullptr;
+
+inline bool mem_span(const WiiMemory& mem, uint32_t vaddr, const uint8_t*& ptr, uint32_t& avail) {
+    if (vaddr >= WiiMemory::MEM1_BASE && vaddr < WiiMemory::MEM1_BASE + WiiMemory::MEM1_SIZE) {
+        avail = (WiiMemory::MEM1_BASE + WiiMemory::MEM1_SIZE) - vaddr;
+        ptr = mem.translate(vaddr, 1);
+        return ptr != nullptr;
+    }
+    if (vaddr >= WiiMemory::MEM2_BASE && vaddr < WiiMemory::MEM2_BASE + WiiMemory::MEM2_SIZE) {
+        avail = (WiiMemory::MEM2_BASE + WiiMemory::MEM2_SIZE) - vaddr;
+        ptr = mem.translate(vaddr, 1);
+        return ptr != nullptr;
+    }
+    return false;
+}
+
+void hle_memcpy(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t dst = ctx.r[3], src = ctx.r[4], n = ctx.r[5];
+    if (n == 0u) return;
+    if (dst != WiiMemory::kGatherPipe) {
+        uint8_t* d = mem.translate(dst, n);
+        const uint8_t* s = mem.translate(src, n);
+        if (d && s) {
+            std::memmove(d, s, n);
+            return;
+        }
+    }
+    g_lifted_memcpy(ctx, mem);
+}
+
+void hle_memset(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t dst = ctx.r[3], n = ctx.r[5];
+    if (n == 0u) return;
+    if (dst != WiiMemory::kGatherPipe) {
+        uint8_t* d = mem.translate(dst, n);
+        if (d) {
+            std::memset(d, int(ctx.r[4] & 0xFFu), n);
+            return;
+        }
+    }
+    g_lifted_memset(ctx, mem);
+}
+
+void hle_memmove(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t dst = ctx.r[3], src = ctx.r[4], n = ctx.r[5];
+    if (n == 0u) return;
+    if (dst != WiiMemory::kGatherPipe) {
+        uint8_t* d = mem.translate(dst, n);
+        const uint8_t* s = mem.translate(src, n);
+        if (d && s) {
+            std::memmove(d, s, n);
+            return;
+        }
+    }
+    g_lifted_memmove(ctx, mem);
+}
+
+void hle_memcmp(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t a = ctx.r[3], b = ctx.r[4], n = ctx.r[5];
+    if (n == 0u) {
+        ctx.r[3] = 0u;
+        return;
+    }
+    const uint8_t* pa = mem.translate(a, n);
+    const uint8_t* pb = mem.translate(b, n);
+    if (pa && pb) {
+        ctx.r[3] = uint32_t(int32_t(std::memcmp(pa, pb, n)));
+        return;
+    }
+    g_lifted_memcmp(ctx, mem);
+}
+
+void hle_strlen(PPCContext& ctx, WiiMemory& mem) {
+    const uint8_t* p = nullptr;
+    uint32_t avail = 0;
+    if (mem_span(mem, ctx.r[3], p, avail)) {
+        if (const void* z = std::memchr(p, 0, avail)) {
+            ctx.r[3] = uint32_t(static_cast<const uint8_t*>(z) - p);
+            return;
+        }
+    }
+    g_lifted_strlen(ctx, mem);
+}
+
+void hle_strcmp(PPCContext& ctx, WiiMemory& mem) {
+    const uint8_t *pa = nullptr, *pb = nullptr;
+    uint32_t avail_a = 0, avail_b = 0;
+    if (mem_span(mem, ctx.r[3], pa, avail_a) && mem_span(mem, ctx.r[4], pb, avail_b) &&
+        std::memchr(pa, 0, avail_a) && std::memchr(pb, 0, avail_b)) {
+        ctx.r[3] = uint32_t(int32_t(std::strcmp(reinterpret_cast<const char*>(pa), reinterpret_cast<const char*>(pb))));
+        return;
+    }
+    g_lifted_strcmp(ctx, mem);
+}
+
+void hle_strncmp(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t n = ctx.r[5];
+    if (n == 0u) {
+        ctx.r[3] = 0u;
+        return;
+    }
+    const uint8_t *pa = nullptr, *pb = nullptr;
+    uint32_t avail_a = 0, avail_b = 0;
+    if (mem_span(mem, ctx.r[3], pa, avail_a) && mem_span(mem, ctx.r[4], pb, avail_b) &&
+        (n <= avail_a || std::memchr(pa, 0, avail_a)) &&
+        (n <= avail_b || std::memchr(pb, 0, avail_b))) {
+        ctx.r[3] = uint32_t(int32_t(std::strncmp(reinterpret_cast<const char*>(pa), reinterpret_cast<const char*>(pb), n)));
+        return;
+    }
+    g_lifted_strncmp(ctx, mem);
+}
+
 void swa_register_sdk_hle() {
+    // Hot libc memory/string HLE
+    g_lifted_memcpy = dispatch_table().at(0x80004338u);
+    swa_register_func(0x80004338u, &hle_memcpy);
+    g_lifted_memset = dispatch_table().at(0x8000443Cu);
+    swa_register_func(0x8000443Cu, &hle_memset);
+    g_lifted_memmove = dispatch_table().at(0x8041BCD0u);
+    swa_register_func(0x8041BCD0u, &hle_memmove);
+    g_lifted_memcmp = dispatch_table().at(0x8041BDF4u);
+    swa_register_func(0x8041BDF4u, &hle_memcmp);
+    g_lifted_strlen = dispatch_table().at(0x804158A4u);
+    swa_register_func(0x804158A4u, &hle_strlen);
+    g_lifted_strcmp = dispatch_table().at(0x8041FECCu);
+    swa_register_func(0x8041FECCu, &hle_strcmp);
+    g_lifted_strncmp = dispatch_table().at(0x8041FFE8u);
+    swa_register_func(0x8041FFE8u, &hle_strncmp);
     // Known libc/libm addresses from ProjectSWA_R.sel
     swa_register_func(0x804226D0u, &hle_cosf);
     swa_register_func(0x8042279Cu, &hle_sinf);
@@ -706,12 +1056,21 @@ void swa_register_sdk_hle() {
     swa_register_func(0x8040D328u, &hle_dsp_send_mail_to);
     swa_register_func(0x8040D404u, &hle_dsp_add_task);
     swa_register_func(0x8043B010u, &hle_dvd_get_drive_status);
+    swa_register_func(0x803E62ACu, &hle_cache_nop);  // DCInvalidateRange
+    swa_register_func(0x803E62D8u, &hle_cache_nop);  // DCFlushRange
+    swa_register_func(0x803E6308u, &hle_cache_nop);  // DCStoreRange
+    swa_register_func(0x803E6338u, &hle_cache_nop);  // DCFlushRangeNoSync
+    swa_register_func(0x803E6364u, &hle_cache_nop);  // DCStoreRangeNoSync
+    swa_register_func(0x803E63BCu, &hle_cache_nop);  // ICInvalidateRange
+    swa_register_func(0x803E6390u, &hle_dc_zero_range);  // DCZeroRange
     swa_register_func(0x80415E50u, &hle_construct_array);
     swa_register_func(0x8046F9DCu, &hle_wpad_control);
     if (!fps30_mode()) {
         swa_register_func(0x8043C99Cu, &hle_conf_get_eurgb60);
         g_lifted_set_frame_rate = dispatch_table().at(0x80013A8Cu);
         swa_register_func(0x80013A8Cu, &hle_set_frame_rate);
+        g_lifted_cam_motion_speed = dispatch_table().at(0x801F22C8u);
+        swa_register_func(0x801F22C8u, &hle_cam_motion_speed);
     }
     if (std::getenv("SWA_NO_NAN_GUARD") == nullptr) {
         g_lifted_castray = dispatch_table().at(0x805CCF7Cu);
@@ -725,6 +1084,17 @@ void swa_register_sdk_hle() {
         g_lifted_airdrag_down = dispatch_table().at(0x800AFA60u);
         swa_register_func(0x800AFA60u, &hle_airdrag_guard<&g_lifted_airdrag_down, 0x800AFA60u>);
     }
+    g_lifted_day_sonic_key_attach = dispatch_table().at(0x80020868u);
+    swa_register_func(0x80020868u, &hle_day_sonic_key_attach);
+    g_lifted_werehog_input = dispatch_table().at(0x801BC78Cu);
+    swa_register_func(0x801BC78Cu, &hle_werehog_input);
+    g_dash_probe = std::getenv("SWA_DASH_PROBE") != nullptr;
+    g_lifted_dash_update = dispatch_table().at(0x801BDAC8u);
+    swa_register_func(0x801BDAC8u, &hle_werehog_dash_update);
+    if (g_dash_probe) {
+        g_lifted_player_input = dispatch_table().at(0x80199390u);
+        swa_register_func(0x80199390u, &hle_probe_player_input);
+    }
     if (std::getenv("SWA_ANIM_PROBE")) {
         g_lifted_nn_scale = dispatch_table().at(0x804ABC94u);
         swa_register_func(0x804ABC94u, &hle_probe_nn_scale);
@@ -735,6 +1105,7 @@ void swa_register_sdk_hle() {
     }
     sched_register_hle();
     ax_register_hle(dispatch_table());
+    ui::register_option_entry(dispatch_table());  // "Graphics Settings" row under the Options menu
 }
 
 thread_local PPCContext* g_current_ctx = nullptr;

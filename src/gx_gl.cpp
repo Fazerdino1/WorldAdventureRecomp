@@ -1,11 +1,15 @@
 #include "gx_gl.hpp"
 
+#include "gl_api.hpp"
+#include "gx_post.hpp"
 #include "memory.hpp"
+#include "ui_graphics_menu.hpp"
 
-#include <GL/glcorearb.h>
 #include <dlfcn.h>
+#include <png.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
@@ -14,7 +18,12 @@
 #include <fstream>
 #include <string>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
 #include <iostream>
+#include <mutex>
+#include <unordered_set>
 #include <map>
 #include <thread>
 #include <unordered_map>
@@ -31,7 +40,7 @@ constexpr int SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
 constexpr uint32_t SDL_WINDOW_OPENGL = 0x2u, SDL_WINDOW_SHOWN = 0x4u, SDL_WINDOW_RESIZABLE = 0x20u;
 constexpr int SDL_GL_CONTEXT_MAJOR_VERSION = 17, SDL_GL_CONTEXT_MINOR_VERSION = 18, SDL_GL_CONTEXT_PROFILE_MASK = 21;
 constexpr int SDL_GL_CONTEXT_PROFILE_CORE = 1, SDL_GL_DOUBLEBUFFER = 5;
-constexpr uint32_t SDL_QUIT_EVENT = 0x100u;
+constexpr uint32_t SDL_QUIT_EVENT = 0x100u, SDL_KEYDOWN_EVENT = 0x300u;
 
 struct Sdl {
     void* lib = nullptr;
@@ -56,6 +65,8 @@ struct Sdl {
     uint8_t (*GameControllerGetButton)(void*, int) = nullptr;
     int16_t (*GameControllerGetAxis)(void*, int) = nullptr;
     const char* (*GameControllerName)(void*) = nullptr;
+    int (*GameControllerGetType)(void*) = nullptr;
+    uint16_t (*GameControllerGetVendor)(void*) = nullptr;
     void (*SetWindowTitle)(void*, const char*) = nullptr;
     uint32_t (*GetMouseState)(int*, int*) = nullptr;
     void (*GetWindowSize)(void*, int*, int*) = nullptr;
@@ -63,39 +74,7 @@ struct Sdl {
 } sdl;
 void* g_pad = nullptr;
 
-#define GL_FUNCS(X)                                                                                  \
-    X(PFNGLCLEARPROC, Clear) X(PFNGLCLEARCOLORPROC, ClearColor) X(PFNGLCLEARDEPTHPROC, ClearDepth)    \
-    X(PFNGLENABLEPROC, Enable) X(PFNGLDISABLEPROC, Disable) X(PFNGLVIEWPORTPROC, Viewport)            \
-    X(PFNGLSCISSORPROC, Scissor) X(PFNGLBLENDFUNCPROC, BlendFunc)                                     \
-    X(PFNGLBLENDEQUATIONPROC, BlendEquation) X(PFNGLDEPTHFUNCPROC, DepthFunc)                         \
-    X(PFNGLCULLFACEPROC, CullFace) X(PFNGLFRONTFACEPROC, FrontFace)                                   \
-    X(PFNGLDEPTHMASKPROC, DepthMask) X(PFNGLCOLORMASKPROC, ColorMask)                                 \
-    X(PFNGLGENTEXTURESPROC, GenTextures) X(PFNGLDELETETEXTURESPROC, DeleteTextures)                   \
-    X(PFNGLBINDTEXTUREPROC, BindTexture) X(PFNGLTEXIMAGE2DPROC, TexImage2D)                           \
-    X(PFNGLTEXPARAMETERIPROC, TexParameteri) X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                 \
-    X(PFNGLDRAWARRAYSPROC, DrawArrays) X(PFNGLGENBUFFERSPROC, GenBuffers)                             \
-    X(PFNGLBINDBUFFERPROC, BindBuffer) X(PFNGLBUFFERDATAPROC, BufferData)                             \
-    X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays) X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray)         \
-    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray)                                      \
-    X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer) X(PFNGLCREATESHADERPROC, CreateShader)       \
-    X(PFNGLSHADERSOURCEPROC, ShaderSource) X(PFNGLCOMPILESHADERPROC, CompileShader)                   \
-    X(PFNGLGETSHADERIVPROC, GetShaderiv) X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog)               \
-    X(PFNGLCREATEPROGRAMPROC, CreateProgram) X(PFNGLATTACHSHADERPROC, AttachShader)                   \
-    X(PFNGLLINKPROGRAMPROC, LinkProgram) X(PFNGLGETPROGRAMIVPROC, GetProgramiv)                       \
-    X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog) X(PFNGLUSEPROGRAMPROC, UseProgram)               \
-    X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) X(PFNGLUNIFORM1IPROC, Uniform1i)               \
-    X(PFNGLUNIFORM1IVPROC, Uniform1iv) X(PFNGLUNIFORM1UIPROC, Uniform1ui)                             \
-    X(PFNGLUNIFORM4UIVPROC, Uniform4uiv) X(PFNGLUNIFORM4FVPROC, Uniform4fv)                           \
-    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)         \
-    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D)                                            \
-    X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer) X(PFNGLGETERRORPROC, GetError)                       \
-    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) X(PFNGLREADPIXELSPROC, ReadPixels)
-
-struct Gl {
-#define DECLARE(type, name) type name = nullptr;
-    GL_FUNCS(DECLARE)
-#undef DECLARE
-} gl;
+using glapi::gl;
 
 void* g_window = nullptr;
 void* g_context = nullptr;
@@ -105,12 +84,41 @@ bool g_failed = false;
 bool g_quit = false;
 int g_scale = 2;
 
-GLuint g_program = 0, g_vao = 0, g_vbo = 0;
+enum ProgKind {
+    PROG_FULL = 0,
+    PROG_FULL_EZ = 1,
+    PROG_NOIND = 2,
+    PROG_NOIND_EZ = 3,
+    PROG_FAST1 = 4,
+    PROG_FAST1_EZ = 5,
+    PROG_COUNT = 6,
+};
+GLuint g_progs[PROG_COUNT] = {};
+constexpr int kNumVbos = 4;
+GLuint g_vaos[kNumVbos] = {};
+GLuint g_vbos[kNumVbos] = {};
+int g_vbo_idx = 0;
+bool g_vbo_allocated[kNumVbos] = {};
 GLuint g_efb_fbo = 0, g_efb_color = 0, g_efb_depth = 0;
+// MSAA: g_efb_fbo renders into multisampled renderbuffers, resolved into g_efb_color/g_efb_depth
+// (attached to g_resolve_fbo) before anything reads the EFB. Without MSAA g_efb_fbo holds the textures.
+GLuint g_resolve_fbo = 0, g_ms_color = 0, g_ms_depth = 0;
+int g_samples = 1, g_max_samples = 1;
+// Perspective projections of the frame with their triangle counts; the heaviest is the scene camera (SSAO)
+struct ProjCandidate {
+    post::SceneDepth p;
+    size_t weight;
+};
+std::vector<ProjCandidate> g_proj_candidates;
+post::SceneDepth g_proj_last;
 GLuint g_copy_fbo = 0;
 struct Uniforms {
-    GLint num_stages, stage, regs, konst, swap, alpha_cmp, tex;
-} u;
+    GLint num_stages, stage, regs, konst, swap, alpha_cmp, tex, fog, fog_color;
+    GLint num_ind, iref, ind_ss, ind_mtx, ind_cmd, texsize;
+} g_u[PROG_COUNT];
+gfx::GfxConfig g_cfg;  // settings of the current frame
+uint64_t g_cfg_version = 0;
+GLfloat g_max_aniso = 1.0f;
 
 uint8_t g_tmem[1u << 20];  // palettes loaded by LOADTLUT
 
@@ -134,6 +142,9 @@ void main() {
 
 // TEV uber-shader: stages are interpreted from the raw BP register values
 const char* kFragmentShader = R"(#version 430 core
+#ifdef OPAQUE_EARLY_Z
+layout(early_fragment_tests) in;
+#endif
 in vec4 v_col0;
 in vec4 v_col1;
 in vec3 v_tc[8];
@@ -145,8 +156,19 @@ uniform vec4 u_konst[4];
 uniform uvec4 u_swap[4];
 uniform uint u_alpha_cmp;
 uniform sampler2D u_tex[8];
+uniform int u_num_ind;
+uniform uint u_iref;
+uniform uint u_ind_ss[2];
+uniform vec4 u_ind_mtx[6];  // rows (ma mc me | mb md mf) of the 3 matrices, w = scale exponent
+uniform uint u_ind_cmd[16];
+uniform vec2 u_texsize[8];  // GX size of each texmap (texel units of indirect offsets)
+uniform uvec4 u_fog;  // A (float bits), C (float bits), B magnitude, B shift | proj << 5 | fsel << 6
+uniform vec4 u_fog_color;
 
-vec4 swizzle(vec4 c, uvec4 s) { return vec4(c[s.x], c[s.y], c[s.z], c[s.w]); }
+vec4 swizzle(vec4 c, uvec4 s) {
+    if (s == uvec4(0u, 1u, 2u, 3u)) return c;
+    return vec4(c[s.x], c[s.y], c[s.z], c[s.w]);
+}
 
 vec4 sample_map(uint map, vec2 st) {
     switch (map) {
@@ -189,31 +211,112 @@ bool alpha_test(uint comp, float a, float ref) {
 const float kBias[4] = float[4](0.0, 0.5, -0.5, 0.0);
 const float kScale[4] = float[4](1.0, 2.0, 4.0, 0.5);
 
+vec2 proj_tc(uint n) {
+    vec3 stq = v_tc[n];
+    return stq.z != 0.0 ? stq.xy / stq.z : stq.xy;
+}
+
+vec3 tev_c_in(uint sel, vec4 R0, vec4 R1, vec4 R2, vec4 R3, vec4 tex, vec4 ras, uint ks) {
+    switch (sel) {
+        case 0u: return R0.rgb;
+        case 1u: return vec3(R0.a);
+        case 2u: return R1.rgb;
+        case 3u: return vec3(R1.a);
+        case 4u: return R2.rgb;
+        case 5u: return vec3(R2.a);
+        case 6u: return R3.rgb;
+        case 7u: return vec3(R3.a);
+        case 8u: return tex.rgb;
+        case 9u: return vec3(tex.a);
+        case 10u: return ras.rgb;
+        case 11u: return vec3(ras.a);
+        case 12u: return vec3(1.0);
+        case 13u: return vec3(0.5);
+        case 14u: return konst_rgb(ks & 31u);
+        default: return vec3(0.0);
+    }
+}
+
+float tev_a_in(uint sel, vec4 R0, vec4 R1, vec4 R2, vec4 R3, vec4 tex, vec4 ras, uint ks) {
+    switch (sel) {
+        case 0u: return R0.a;
+        case 1u: return R1.a;
+        case 2u: return R2.a;
+        case 3u: return R3.a;
+        case 4u: return tex.a;
+        case 5u: return ras.a;
+        case 6u: return konst_a((ks >> 5) & 31u);
+        default: return 0.0;
+    }
+}
+
 void main() {
-    vec4 R[4] = u_regs;  // PREV, C0, C1, C2
+    vec4 R0 = u_regs[0], R1 = u_regs[1], R2 = u_regs[2], R3 = u_regs[3];  // PREV, C0, C1, C2
+#ifndef NO_INDIRECT
+    // Indirect stages: one sample each, read as integers in (A, B, G) order like the hardware
+    ivec3 ind[4];
+    if (u_num_ind > 0) {
+        for (int k = 0; k < 4; ++k) {
+            if (k >= u_num_ind) { ind[k] = ivec3(0); continue; }
+            uint ref = u_iref >> (6 * k);
+            uint ss = u_ind_ss[k >> 1] >> (8 * (k & 1));
+            vec2 st = proj_tc((ref >> 3) & 7u) / vec2(float(1u << (ss & 15u)), float(1u << ((ss >> 4) & 15u)));
+            ind[k] = ivec3(round(sample_map(ref & 7u, st).abg * 255.0));
+        }
+    }
+    vec2 tevcoord = vec2(0.0);  // texel units, carried from stage to stage (fb_addprev)
+#endif
     for (int i = 0; i < u_num_stages; ++i) {
         uvec4 s = u_stage[i];
         uint cenv = s.x, aenv = s.y, ord = s.z, ks = s.w;
         vec4 tex = vec4(1.0);
-        if (((ord >> 6) & 1u) != 0u) {
-            vec3 stq = v_tc[(ord >> 3) & 7u];
-            vec2 st = stq.z != 0.0 ? stq.xy / stq.z : stq.xy;
-            tex = sample_map(ord & 7u, st);
+        bool need_tex = ((ord >> 6) & 1u) != 0u;
+#ifndef NO_INDIRECT
+        if (need_tex || u_num_ind > 0) {
+            uint ic = u_num_ind > 0 ? u_ind_cmd[i] : 0u;
+            vec2 st = proj_tc((ord >> 3) & 7u);
+            if (ic != 0u) {
+                vec2 size = u_texsize[ord & 7u];
+                // IND_CMD: bt 0-1, fmt 2-3, bias 4-6, mtx 9-12, wrap S 13-15, wrap T 16-18, add prev 20
+                vec2 t = st * size;
+                uint sw = (ic >> 13) & 7u, tw = (ic >> 16) & 7u;
+                if (sw == 6u) t.x = 0.0; else if (sw != 0u) t.x = mod(t.x, float(256u >> (sw - 1u)));
+                if (tw == 6u) t.y = 0.0; else if (tw != 0u) t.y = mod(t.y, float(256u >> (tw - 1u)));
+                uint fmt = (ic >> 2) & 3u;
+                ivec3 c = ind[ic & 3u] & ivec3(fmt == 0u ? 255 : fmt == 1u ? 31 : fmt == 2u ? 15 : 7);
+                uint bias = (ic >> 4) & 7u;
+                int b = fmt == 0u ? -128 : 1;
+                if ((bias & 1u) != 0u) c.x += b;
+                if ((bias & 2u) != 0u) c.y += b;
+                if ((bias & 4u) != 0u) c.z += b;
+                uint mid = (ic >> 9) & 15u;
+                vec2 off = vec2(0.0);
+                if (mid >= 1u && mid <= 3u) {
+                    vec4 r0 = u_ind_mtx[(mid - 1u) * 2u], r1 = u_ind_mtx[(mid - 1u) * 2u + 1u];
+                    off = vec2(dot(r0.xyz, vec3(c)), dot(r1.xyz, vec3(c))) * r0.w;
+                } else if ((mid >= 5u && mid <= 7u) || (mid >= 9u && mid <= 11u)) {  // dynamic S / T matrices
+                    float e = u_ind_mtx[((mid & 3u) - 1u) * 2u].w;
+                    off = st * size * float(mid < 8u ? c.x : c.y) / 256.0 * e;
+                }
+                tevcoord = (((ic >> 20) & 1u) != 0u ? tevcoord : vec2(0.0)) + t + off;
+                st = tevcoord / size;
+            } else if (u_num_ind > 0) {
+                tevcoord = st * u_texsize[ord & 7u];
+            }
+            if (need_tex) tex = sample_map(ord & 7u, st);
         }
+#else
+        if (need_tex) tex = sample_map(ord & 7u, proj_tc((ord >> 3) & 7u));
+#endif
         uint chan = (ord >> 7) & 7u;
         vec4 ras = chan == 0u ? v_col0 : (chan == 1u ? v_col1 : vec4(0.0));
         ras = swizzle(ras, u_swap[aenv & 3u]);
         tex = swizzle(tex, u_swap[(aenv >> 2) & 3u]);
-        vec3 kc = konst_rgb(ks & 31u);
-        float ka = konst_a((ks >> 5) & 31u);
 
-        vec3 cin[16] = vec3[16](R[0].rgb, vec3(R[0].a), R[1].rgb, vec3(R[1].a), R[2].rgb, vec3(R[2].a),
-                                R[3].rgb, vec3(R[3].a), tex.rgb, vec3(tex.a), ras.rgb, vec3(ras.a),
-                                vec3(1.0), vec3(0.5), kc, vec3(0.0));
-        float ain[8] = float[8](R[0].a, R[1].a, R[2].a, R[3].a, tex.a, ras.a, ka, 0.0);
-
-        vec3 ca = clamp(cin[(cenv >> 12) & 15u], 0.0, 1.0), cb = clamp(cin[(cenv >> 8) & 15u], 0.0, 1.0);
-        vec3 cc = clamp(cin[(cenv >> 4) & 15u], 0.0, 1.0), cd = cin[cenv & 15u];
+        vec3 ca = clamp(tev_c_in((cenv >> 12) & 15u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        vec3 cb = clamp(tev_c_in((cenv >> 8) & 15u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        vec3 cc = clamp(tev_c_in((cenv >> 4) & 15u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        vec3 cd = tev_c_in(cenv & 15u, R0, R1, R2, R3, tex, ras, ks);
         uint cbias = (cenv >> 16) & 3u, csub = (cenv >> 18) & 1u, cclamp = (cenv >> 19) & 1u;
         uint cscale = (cenv >> 20) & 3u, cdest = (cenv >> 22) & 3u;
         vec3 cres;
@@ -232,8 +335,10 @@ void main() {
         }
         cres = cclamp != 0u ? clamp(cres, 0.0, 1.0) : clamp(cres, -4.0, 4.0);
 
-        float aa = clamp(ain[(aenv >> 13) & 7u], 0.0, 1.0), ab = clamp(ain[(aenv >> 10) & 7u], 0.0, 1.0);
-        float ac = clamp(ain[(aenv >> 7) & 7u], 0.0, 1.0), ad = ain[(aenv >> 4) & 7u];
+        float aa = clamp(tev_a_in((aenv >> 13) & 7u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        float ab = clamp(tev_a_in((aenv >> 10) & 7u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        float ac = clamp(tev_a_in((aenv >> 7) & 7u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        float ad = tev_a_in((aenv >> 4) & 7u, R0, R1, R2, R3, tex, ras, ks);
         uint abias = (aenv >> 16) & 3u, asub = (aenv >> 18) & 1u, aclamp = (aenv >> 19) & 1u;
         uint ascale = (aenv >> 20) & 3u, adest = (aenv >> 22) & 3u;
         float ares;
@@ -247,16 +352,167 @@ void main() {
             ares = ad + (b ? ac : 0.0);
         }
         ares = aclamp != 0u ? clamp(ares, 0.0, 1.0) : clamp(ares, -4.0, 4.0);
-        R[cdest].rgb = cres;
-        R[adest].a = ares;
+        if (cdest == 0u) R0.rgb = cres; else if (cdest == 1u) R1.rgb = cres; else if (cdest == 2u) R2.rgb = cres; else R3.rgb = cres;
+        if (adest == 0u) R0.a = ares; else if (adest == 1u) R1.a = ares; else if (adest == 2u) R2.a = ares; else R3.a = ares;
     }
-    vec4 outc = clamp(R[0], 0.0, 1.0);
+    vec4 outc = clamp(R0, 0.0, 1.0);
+#ifndef OPAQUE_EARLY_Z
     float ref0 = float(u_alpha_cmp & 255u) / 255.0, ref1 = float((u_alpha_cmp >> 8) & 255u) / 255.0;
     bool t0 = alpha_test((u_alpha_cmp >> 16) & 7u, outc.a, ref0);
     bool t1 = alpha_test((u_alpha_cmp >> 19) & 7u, outc.a, ref1);
     uint logic = (u_alpha_cmp >> 22) & 3u;
     bool pass = logic == 0u ? (t0 && t1) : logic == 1u ? (t0 || t1) : logic == 2u ? (t0 != t1) : (t0 == t1);
     if (!pass) discard;
+#endif
+    uint fsel = (u_fog.w >> 6) & 7u;
+    if (fsel != 0u) {  // GX fog, as Dolphin computes it from the 24-bit depth
+        uint zc = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 16777215.0);
+        float a = uintBitsToFloat(u_fog.x), ze;
+        if (((u_fog.w >> 5) & 1u) == 0u) ze = a * 16777216.0 / float(int(u_fog.z) - int(zc >> (u_fog.w & 31u)));
+        else ze = a * float(zc) / 16777216.0;
+        float f = clamp(ze - uintBitsToFloat(u_fog.y), 0.0, 1.0);
+        if (fsel == 4u) f = 1.0 - exp2(-8.0 * f);
+        else if (fsel == 5u) f = 1.0 - exp2(-8.0 * f * f);
+        else if (fsel == 6u) f = exp2(-8.0 * (1.0 - f));
+        else if (fsel == 7u) { f = 1.0 - f; f = exp2(-8.0 * f * f); }
+        outc.rgb = mix(outc.rgb, u_fog_color.rgb, f);
+    }
+    frag = outc;
+}
+)";
+
+const char* kVertexShaderFast1 = R"(#version 430 core
+layout(location = 0) in vec4 a_pos;
+layout(location = 1) in vec4 a_col0;
+layout(location = 3) in vec3 a_tc0;
+out vec4 v_col0;
+out vec3 v_tc0;
+void main() {
+    gl_Position = a_pos;
+    v_col0 = a_col0;
+    v_tc0 = a_tc0;
+}
+)";
+
+const char* kFragmentShaderFast1 = R"(#version 430 core
+#ifdef OPAQUE_EARLY_Z
+layout(early_fragment_tests) in;
+#endif
+in vec4 v_col0;
+in vec3 v_tc0;
+out vec4 frag;
+uniform uvec4 u_stage0;
+uniform vec4 u_regs[4];
+uniform vec4 u_konst[4];
+uniform uint u_alpha_cmp;
+uniform sampler2D u_tex0;
+uniform uvec4 u_fog;
+uniform vec4 u_fog_color;
+
+vec3 konst_rgb(uint sel) {
+    if (sel <= 7u) return vec3(float(8u - sel) / 8.0);
+    if (sel >= 12u && sel <= 15u) return u_konst[sel - 12u].rgb;
+    if (sel >= 16u) return vec3(u_konst[(sel - 16u) & 3u][(sel - 16u) >> 2]);
+    return vec3(0.0);
+}
+float konst_a(uint sel) {
+    if (sel <= 7u) return float(8u - sel) / 8.0;
+    if (sel >= 16u) return u_konst[(sel - 16u) & 3u][(sel - 16u) >> 2];
+    return 0.0;
+}
+bool alpha_test(uint comp, float a, float ref) {
+    switch (comp) {
+        case 0u: return false;
+        case 1u: return a < ref;
+        case 2u: return abs(a - ref) < 0.5 / 255.0;
+        case 3u: return a <= ref + 0.5 / 255.0;
+        case 4u: return a > ref;
+        case 5u: return abs(a - ref) >= 0.5 / 255.0;
+        case 6u: return a >= ref - 0.5 / 255.0;
+        default: return true;
+    }
+}
+const float kBias[4] = float[4](0.0, 0.5, -0.5, 0.0);
+const float kScale[4] = float[4](1.0, 2.0, 4.0, 0.5);
+
+vec3 tev_c_in(uint sel, vec4 R0, vec4 tex, vec4 ras, uint ks) {
+    switch (sel) {
+        case 0u: return R0.rgb;
+        case 1u: return vec3(R0.a);
+        case 2u: return u_regs[1].rgb;
+        case 3u: return vec3(u_regs[1].a);
+        case 4u: return u_regs[2].rgb;
+        case 5u: return vec3(u_regs[2].a);
+        case 6u: return u_regs[3].rgb;
+        case 7u: return vec3(u_regs[3].a);
+        case 8u: return tex.rgb;
+        case 9u: return vec3(tex.a);
+        case 10u: return ras.rgb;
+        case 11u: return vec3(ras.a);
+        case 12u: return vec3(1.0);
+        case 13u: return vec3(0.5);
+        case 14u: return konst_rgb(ks & 31u);
+        default: return vec3(0.0);
+    }
+}
+float tev_a_in(uint sel, vec4 R0, vec4 tex, vec4 ras, uint ks) {
+    switch (sel) {
+        case 0u: return R0.a;
+        case 1u: return u_regs[1].a;
+        case 2u: return u_regs[2].a;
+        case 3u: return u_regs[3].a;
+        case 4u: return tex.a;
+        case 5u: return ras.a;
+        case 6u: return konst_a((ks >> 5) & 31u);
+        default: return 0.0;
+    }
+}
+void main() {
+    uint cenv = u_stage0.x, aenv = u_stage0.y, ord = u_stage0.z, ks = u_stage0.w;
+    vec4 tex = vec4(1.0);
+    if (((ord >> 6) & 1u) != 0u) {
+        vec2 st = v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy;
+        tex = texture(u_tex0, st);
+    }
+    uint chan = (ord >> 7) & 7u;
+    vec4 ras = chan == 0u ? v_col0 : vec4(0.0);
+    vec4 R0 = u_regs[0];
+    vec3 ca = clamp(tev_c_in((cenv >> 12) & 15u, R0, tex, ras, ks), 0.0, 1.0);
+    vec3 cb = clamp(tev_c_in((cenv >> 8) & 15u, R0, tex, ras, ks), 0.0, 1.0);
+    vec3 cc = clamp(tev_c_in((cenv >> 4) & 15u, R0, tex, ras, ks), 0.0, 1.0);
+    vec3 cd = tev_c_in(cenv & 15u, R0, tex, ras, ks);
+    uint cbias = (cenv >> 16) & 3u, csub = (cenv >> 18) & 1u, cclamp = (cenv >> 19) & 1u, cscale = (cenv >> 20) & 3u;
+    vec3 cres = (cd + (csub != 0u ? -mix(ca, cb, cc) : mix(ca, cb, cc)) + kBias[cbias]) * kScale[cscale];
+    cres = cclamp != 0u ? clamp(cres, 0.0, 1.0) : clamp(cres, -4.0, 4.0);
+    float aa = clamp(tev_a_in((aenv >> 13) & 7u, R0, tex, ras, ks), 0.0, 1.0);
+    float ab = clamp(tev_a_in((aenv >> 10) & 7u, R0, tex, ras, ks), 0.0, 1.0);
+    float ac = clamp(tev_a_in((aenv >> 7) & 7u, R0, tex, ras, ks), 0.0, 1.0);
+    float ad = tev_a_in((aenv >> 4) & 7u, R0, tex, ras, ks);
+    uint abias = (aenv >> 16) & 3u, asub = (aenv >> 18) & 1u, aclamp = (aenv >> 19) & 1u, ascale = (aenv >> 20) & 3u;
+    float ares = (ad + (asub != 0u ? -mix(aa, ab, ac) : mix(aa, ab, ac)) + kBias[abias]) * kScale[ascale];
+    ares = aclamp != 0u ? clamp(ares, 0.0, 1.0) : clamp(ares, -4.0, 4.0);
+    vec4 outc = clamp(vec4(cres, ares), 0.0, 1.0);
+#ifndef OPAQUE_EARLY_Z
+    float ref0 = float(u_alpha_cmp & 255u) / 255.0, ref1 = float((u_alpha_cmp >> 8) & 255u) / 255.0;
+    bool t0 = alpha_test((u_alpha_cmp >> 16) & 7u, outc.a, ref0);
+    bool t1 = alpha_test((u_alpha_cmp >> 19) & 7u, outc.a, ref1);
+    uint logic = (u_alpha_cmp >> 22) & 3u;
+    bool pass = logic == 0u ? (t0 && t1) : logic == 1u ? (t0 || t1) : logic == 2u ? (t0 != t1) : (t0 == t1);
+    if (!pass) discard;
+#endif
+    uint fsel = (u_fog.w >> 6) & 7u;
+    if (fsel != 0u) {
+        uint zc = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 16777215.0);
+        float a = uintBitsToFloat(u_fog.x), ze;
+        if (((u_fog.w >> 5) & 1u) == 0u) ze = a * 16777216.0 / float(int(u_fog.z) - int(zc >> (u_fog.w & 31u)));
+        else ze = a * float(zc) / 16777216.0;
+        float f = clamp(ze - uintBitsToFloat(u_fog.y), 0.0, 1.0);
+        if (fsel == 4u) f = 1.0 - exp2(-8.0 * f);
+        else if (fsel == 5u) f = 1.0 - exp2(-8.0 * f * f);
+        else if (fsel == 6u) f = exp2(-8.0 * (1.0 - f));
+        else if (fsel == 7u) { f = 1.0 - f; f = exp2(-8.0 * f * f); }
+        outc.rgb = mix(outc.rgb, u_fog_color.rgb, f);
+    }
     frag = outc;
 }
 )";
@@ -307,6 +563,8 @@ bool create_context() {
     load_sym(sdl.GameControllerGetButton, "SDL_GameControllerGetButton");
     load_sym(sdl.GameControllerGetAxis, "SDL_GameControllerGetAxis");
     load_sym(sdl.GameControllerName, "SDL_GameControllerName");
+    load_sym(sdl.GameControllerGetType, "SDL_GameControllerGetType");
+    load_sym(sdl.GameControllerGetVendor, "SDL_GameControllerGetVendor");
     if (!ok || sdl.Init(SDL_INIT_VIDEO) != 0) return false;
     if (sdl.InitSubSystem) sdl.InitSubSystem(0x2000u | 0x200u);  // SDL_INIT_GAMECONTROLLER | JOYSTICK
     sdl.GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
@@ -326,7 +584,7 @@ bool create_context() {
     g_context_thread = std::this_thread::get_id();
     sdl.GL_SetSwapInterval(0);  // pacing comes from the emulated VI
 #define LOAD(type, name) gl.name = reinterpret_cast<type>(sdl.GL_GetProcAddress("gl" #name)); ok = ok && gl.name;
-    GL_FUNCS(LOAD)
+    SWA_GL_FUNCS(LOAD)
 #undef LOAD
     return ok;
 }
@@ -400,39 +658,47 @@ uint32_t tlut_color(uint32_t tlut_fmt, uint32_t tlut_off, uint32_t index) {
 void decode_cmpr_block(const uint8_t* src, uint32_t* out, int stride) {
     const uint16_t c0 = uint16_t((src[0] << 8) | src[1]), c1 = uint16_t((src[2] << 8) | src[3]);
     uint32_t pal[4];
-    pal[0] = from565(c0);
-    pal[1] = from565(c1);
-    auto ch = [](uint32_t c, int s) { return (c >> s) & 255u; };
+    const uint32_t p0 = from565(c0);
+    const uint32_t p1 = from565(c1);
+    pal[0] = p0;
+    pal[1] = p1;
+    const uint32_t r0 = p0 & 0xFFu, g0 = (p0 >> 8) & 0xFFu, b0 = (p0 >> 16) & 0xFFu;
+    const uint32_t r1 = p1 & 0xFFu, g1 = (p1 >> 8) & 0xFFu, b1 = (p1 >> 16) & 0xFFu;
     if (c0 > c1) {
-        uint32_t p2 = 0, p3 = 0;
-        for (int s = 0; s < 24; s += 8) {
-            p2 |= ((ch(pal[0], s) * 2 + ch(pal[1], s)) / 3) << s;
-            p3 |= ((ch(pal[0], s) + ch(pal[1], s) * 2) / 3) << s;
-        }
-        pal[2] = p2 | 0xFF000000u;
-        pal[3] = p3 | 0xFF000000u;
+        pal[2] = (((r0 * 2u + r1) * 683u) >> 11) | ((((g0 * 2u + g1) * 683u) >> 11) << 8) |
+                 ((((b0 * 2u + b1) * 683u) >> 11) << 16) | 0xFF000000u;
+        pal[3] = (((r0 + r1 * 2u) * 683u) >> 11) | ((((g0 + g1 * 2u) * 683u) >> 11) << 8) |
+                 ((((b0 + b1 * 2u) * 683u) >> 11) << 16) | 0xFF000000u;
     } else {
-        uint32_t p2 = 0;
-        for (int s = 0; s < 24; s += 8) p2 |= ((ch(pal[0], s) + ch(pal[1], s)) / 2) << s;
-        pal[2] = p2 | 0xFF000000u;
-        pal[3] = 0;
+        pal[2] = ((r0 + r1) >> 1) | (((g0 + g1) >> 1) << 8) | (((b0 + b1) >> 1) << 16) | 0xFF000000u;
+        pal[3] = 0u;
     }
     for (int y = 0; y < 4; ++y) {
         const uint8_t bits = src[4 + y];
-        for (int x = 0; x < 4; ++x) out[y * stride + x] = pal[(bits >> (6 - x * 2)) & 3];
+        uint32_t* row = out + y * stride;
+        row[0] = pal[bits >> 6];
+        row[1] = pal[(bits >> 4) & 3];
+        row[2] = pal[(bits >> 2) & 3];
+        row[3] = pal[bits & 3];
     }
 }
 
-std::vector<uint32_t> decode_texture(const uint8_t* src, uint32_t fmt, int w, int h, uint32_t tlut_fmt,
-                                     uint32_t tlut_off) {
+void decode_texture(const uint8_t* src, uint32_t fmt, int w, int h, uint32_t tlut_fmt, uint32_t tlut_off,
+                    std::vector<uint32_t>& out, std::vector<uint32_t>& scratch) {
     const FormatInfo fi = format_info(fmt);
     const int bx_count = (w + fi.bw - 1) / fi.bw, by_count = (h + fi.bh - 1) / fi.bh;
     const int pw = bx_count * fi.bw, ph = by_count * fi.bh;
-    std::vector<uint32_t> img(size_t(pw) * ph);
+    std::vector<uint32_t>& target = (pw != w || ph != h) ? scratch : out;
+    target.resize(size_t(pw) * ph);
+    uint32_t pal[256];
+    if (fmt == 8 || fmt == 9) {
+        const int count = fmt == 8 ? 16 : 256;
+        for (int i = 0; i < count; ++i) pal[i] = tlut_color(tlut_fmt, tlut_off, uint32_t(i));
+    }
     for (int by = 0; by < by_count; ++by) {
         for (int bx = 0; bx < bx_count; ++bx) {
             const uint8_t* b = src + (size_t(by) * bx_count + bx) * fi.block_bytes;
-            uint32_t* o = img.data() + size_t(by * fi.bh) * pw + bx * fi.bw;
+            uint32_t* o = target.data() + size_t(by * fi.bh) * pw + bx * fi.bw;
             switch (fmt) {
                 case 0:  // I4
                     for (int i = 0; i < 64; ++i) {
@@ -466,11 +732,11 @@ std::vector<uint32_t> decode_texture(const uint8_t* src, uint32_t fmt, int w, in
                 case 8:  // C4
                     for (int i = 0; i < 64; ++i) {
                         const uint32_t idx = (b[i / 2] >> ((i & 1) ? 0 : 4)) & 15;
-                        o[(i / 8) * pw + i % 8] = tlut_color(tlut_fmt, tlut_off, idx);
+                        o[(i / 8) * pw + i % 8] = pal[idx];
                     }
                     break;
                 case 9:  // C8
-                    for (int i = 0; i < 32; ++i) o[(i / 8) * pw + i % 8] = tlut_color(tlut_fmt, tlut_off, b[i]);
+                    for (int i = 0; i < 32; ++i) o[(i / 8) * pw + i % 8] = pal[b[i]];
                     break;
                 case 10:  // C14X2
                     for (int i = 0; i < 16; ++i) {
@@ -488,11 +754,9 @@ std::vector<uint32_t> decode_texture(const uint8_t* src, uint32_t fmt, int w, in
         }
     }
     if (pw != w || ph != h) {
-        std::vector<uint32_t> crop(size_t(w) * h);
-        for (int y = 0; y < h; ++y) std::memcpy(&crop[size_t(y) * w], &img[size_t(y) * pw], size_t(w) * 4);
-        return crop;
+        out.resize(size_t(w) * h);
+        for (int y = 0; y < h; ++y) std::memcpy(&out[size_t(y) * w], &target[size_t(y) * pw], size_t(w) * 4);
     }
-    return img;
 }
 
 uint64_t hash_bytes(const uint8_t* p, size_t n) {
@@ -507,53 +771,337 @@ uint64_t hash_bytes(const uint8_t* p, size_t n) {
     return h;
 }
 
+// Fast per-frame change detector for large textures (avoids hashing tens of MB every frame)
+uint64_t hash_bytes_quick(const uint8_t* p, size_t n) {
+    if (n <= 4096) return hash_bytes(p, n);
+    uint64_t h = hash_bytes(p, 256) ^ (hash_bytes(p + n - 256, 256) * 0x9E3779B97F4A7C15ULL);
+    const size_t span = n - 512;
+    const size_t step = span / 8;
+    for (size_t k = 0; k < 8; ++k) h ^= hash_bytes(p + 256 + k * step, 32) * (k + 17);
+    return h;
+}
+
+struct SamplerCache {
+    bool valid = false;
+    uint32_t mode0 = 0, mode1 = 0;
+    int aniso = -1;
+};
+
 struct CachedTexture {
     GLuint id = 0;
     uint64_t hash = 0;
     uint64_t frame_checked = ~0ULL;
+    int w = 0, h = 0;
+    int levels = 1;        // mip levels uploaded from the game data
+    bool generated = false;  // mip chain made by glGenerateMipmap
+    SamplerCache sampler;
 };
 std::unordered_map<uint64_t, CachedTexture> g_textures;
+struct TexMru {
+    uint64_t key = 0;
+    CachedTexture* ct = nullptr;
+};
+TexMru g_tex_mru[16] = {};
 struct EfbCopyTexture {
     GLuint id = 0;
-    int w = 0, h = 0;
+    int w = 0, h = 0, scale = 0;
+    SamplerCache sampler;
 };
-std::map<uint32_t, EfbCopyTexture> g_efb_copies;  // guest address -> texture made from the EFB
+std::unordered_map<uint32_t, EfbCopyTexture> g_efb_copies;  // guest address -> texture made from the EFB
 uint64_t g_frame = 0;
 GLuint g_white = 0;
 
-GLuint bind_texture(WiiMemory& mem, const TexBinding& tb) {
+// Mip levels the sampler asks for (TX_SETMODE0 mip filter, TX_SETMODE1 max LOD), limited by the size
+int texture_levels(const TexBinding& tb, int w, int h) {
+    if (g_cfg.mipmaps == 0 || ((tb.mode0 >> 5) & 3) == 0) return 1;
+    int full = 1;
+    while ((std::max(w, h) >> full) > 0) ++full;
+    const int max_lod = int((tb.mode1 >> 8) & 0xFF);
+    return std::clamp((max_lod + 15) / 16 + 1, 1, std::min(full, 11));
+}
+
+int msaa_samples(int setting);
+GLuint efb_read_fbo(int x, int y, int w, int h, bool depth);
+void create_efb(int scale, int samples);
+
+// ---------------------------------------------------------------------------------------------
+// HD texture packs: textures/<hash>.png replaces a game texture; "Dump Textures" writes the originals to
+// textures/dump/<hash>.png. The hash (16 hex digits) covers the base level data, its size / format and
+// the palette, so it is stable from one run to the next.
+
+std::unordered_map<uint64_t, std::string> g_hd_available;
+std::unordered_set<uint64_t> g_dumped;
+std::atomic<PadType> g_pad_type{PadType::None};
+std::atomic<bool> g_hd_rescan{false};
+
+uint64_t hd_hash(const uint8_t* src, uint32_t base_bytes, uint32_t image0, uint64_t tlut_hash) {
+    return hash_bytes(src, base_bytes) ^ (uint64_t(image0 & 0xFFFFFFu) * 0x9E3779B97F4A7C15ULL) ^ tlut_hash;
+}
+
+std::string hd_name(uint64_t h) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return buf;
+}
+
+void scan_hd_dir(const std::string& dir) {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::filesystem::path& p = e.path();
+        if (p.extension() != ".png" || p.stem().string().size() != 16) continue;
+        char* end = nullptr;
+        const std::string stem = p.stem().string();
+        const uint64_t h = std::strtoull(stem.c_str(), &end, 16);
+        if (end && *end == 0) g_hd_available[h] = p.string();
+    }
+}
+
+void scan_hd_textures() {
+    g_hd_available.clear();
+    scan_hd_dir("textures");
+    PadType pt = g_pad_type.load();
+    if (const char* env = std::getenv("SWA_PAD_TYPE")) {
+        std::string v = env;
+        for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "ps" || v == "playstation") pt = PadType::PlayStation;
+        else if (v == "xbox") pt = PadType::Xbox;
+    }
+    const char* sub = (pt == PadType::PlayStation) ? "textures/ps" : "textures/xbox";
+    scan_hd_dir(sub);
+    std::cout << "[GX] HD texture pack: " << g_hd_available.size() << " textures in textures/ (pad: "
+              << (pt == PadType::PlayStation ? "PlayStation" : pt == PadType::Xbox ? "Xbox" : "default") << ")\n";
+}
+
+bool load_png(const std::string& path, std::vector<uint32_t>& px, int& w, int& h) {
+    png_image img{};
+    img.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_file(&img, path.c_str())) return false;
+    img.format = PNG_FORMAT_RGBA;
+    px.resize(size_t(img.width) * img.height);
+    if (!png_image_finish_read(&img, nullptr, px.data(), 0, nullptr)) {
+        std::cerr << "[GX] cannot read " << path << ": " << img.message << "\n";
+        return false;
+    }
+    w = int(img.width);
+    h = int(img.height);
+    return true;
+}
+
+// PNG encoding runs on its own thread so dumping does not stall rendering
+struct DumpJob {
+    std::string path;
+    int w, h;
+    std::vector<uint32_t> px;
+};
+std::deque<DumpJob> g_dump_queue;
+std::mutex g_dump_mutex;
+std::condition_variable g_dump_cv;
+
+void dump_texture(uint64_t h, const std::vector<uint32_t>& px, int w, int hgt) {
+    if (!g_dumped.insert(h).second) return;
+    static bool started = false;
+    if (!started) {
+        started = true;
+        std::error_code ec;
+        std::filesystem::create_directories("textures/dump", ec);
+        std::thread([] {
+            for (;;) {
+                DumpJob job;
+                {
+                    std::unique_lock lk(g_dump_mutex);
+                    g_dump_cv.wait(lk, [] { return !g_dump_queue.empty(); });
+                    job = std::move(g_dump_queue.front());
+                    g_dump_queue.pop_front();
+                }
+                if (std::filesystem::exists(job.path)) continue;
+                png_image img{};
+                img.version = PNG_IMAGE_VERSION;
+                img.width = png_uint_32(job.w);
+                img.height = png_uint_32(job.h);
+                img.format = PNG_FORMAT_RGBA;
+                if (!png_image_write_to_file(&img, job.path.c_str(), 0, job.px.data(), 0, nullptr))
+                    std::cerr << "[GX] cannot write " << job.path << "\n";
+            }
+        }).detach();
+    }
+    {
+        std::lock_guard lk(g_dump_mutex);
+        g_dump_queue.push_back({"textures/dump/" + hd_name(h) + ".png", w, hgt, px});
+    }
+    g_dump_cv.notify_one();
+}
+
+// Per-draw GL state cache (invalidated after EFB copies, post-processing, menu, or context release)
+struct GlStateCache {
+    bool valid = false;
+    int cur_prog = -1;
+    int active_unit = -1;
+    GLuint bound_tex[8] = {};
+    int num_stages = -1;
+    std::array<std::array<uint32_t, 4>, 16> stages{};
+    std::array<std::array<float, 4>, 4> regs{};
+    std::array<std::array<float, 4>, 4> konst{};
+    std::array<std::array<uint32_t, 4>, 4> swap{};
+    uint32_t alpha_cmp = 0;
+    uint32_t blend = 0, zmode = 0;
+    int scissor[4] = {};
+    int near_clip = -1;
+    std::array<uint32_t, 5> fog = {};
+    int fog_enabled = -1;
+    int num_ind = -1;
+    bool ind_valid = false;
+    uint32_t iref = 0;
+    std::array<uint32_t, 2> ind_ss{};
+    std::array<uint32_t, 9> ind_mtx{};
+    std::array<uint32_t, 16> ind_cmd{};
+    std::array<uint32_t, 8> ind_tex_img0{};
+} g_gl_cache;
+
+void invalidate_gl_cache() {
+    g_gl_cache.valid = false;
+    g_gl_cache.cur_prog = -1;
+    g_gl_cache.active_unit = -1;
+    g_gl_cache.ind_valid = false;
+}
+
+void drop_texture_cache() {
+    for (auto& [key, ct] : g_textures)
+        if (ct.id) gl.DeleteTextures(1, &ct.id);
+    g_textures.clear();
+    for (auto& e : g_tex_mru) e = {};
+    invalidate_gl_cache();
+}
+
+struct BoundTexture {
+    GLuint id;
+    int levels;      // usable mip levels (1 = base only)
+    bool generated;  // levels made by the driver rather than read from the game
+    SamplerCache* sampler;
+};
+
+BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit) {
     const uint32_t addr = 0x80000000u | ((tb.image3 & 0x00FFFFFFu) << 5);
     const int w = int(tb.image0 & 0x3FF) + 1, h = int((tb.image0 >> 10) & 0x3FF) + 1;
     const uint32_t fmt = (tb.image0 >> 20) & 0xF;
-    if (auto it = g_efb_copies.find(addr); it != g_efb_copies.end()) return it->second.id;
+    if (!g_efb_copies.empty()) {
+        if (auto it = g_efb_copies.find(addr); it != g_efb_copies.end())
+            return {it->second.id, 1, false, &it->second.sampler};
+    }
 
-    const uint32_t bytes = texture_bytes(fmt, w, h);
+    int levels = texture_levels(tb, w, h);
+    uint32_t bytes = 0;
+    for (int l = 0; l < levels; ++l) bytes += texture_bytes(fmt, std::max(1, w >> l), std::max(1, h >> l));
     const uint8_t* src = mem.translate(addr, bytes);
-    if (!src) return g_white;
+    if (!src && levels > 1) {  // mip chain would run past the end of memory: base level only
+        levels = 1;
+        bytes = texture_bytes(fmt, w, h);
+        src = mem.translate(addr, bytes);
+    }
+    if (!src) return {g_white, 1, false, nullptr};
     const uint32_t tlut_fmt = (tb.tlut >> 10) & 3, tlut_off = (tb.tlut & 0x3FF) << 9;
-    const uint64_t key = (uint64_t(addr) << 32) ^ (uint64_t(tb.image0) << 4) ^ (fmt >= 8 && fmt <= 10 ? tb.tlut : 0);
-    CachedTexture& ct = g_textures[key];
-    if (ct.id && ct.frame_checked == g_frame) return ct.id;
-    uint64_t h64 = hash_bytes(src, bytes);
-    if (fmt >= 8 && fmt <= 10) h64 ^= hash_bytes(g_tmem + (tlut_off & (sizeof(g_tmem) - 1)), fmt == 8 ? 32 : 512) * 31;
+    const uint64_t key = (uint64_t(addr) << 32) ^ (uint64_t(tb.image0) << 4) ^ (fmt >= 8 && fmt <= 10 ? tb.tlut : 0) ^
+                         (uint64_t(levels) << 58);
+    TexMru& mru = g_tex_mru[(key ^ (key >> 32)) & 15u];
+    if (mru.ct && mru.key == key && mru.ct->id && mru.ct->frame_checked == g_frame)
+        return {mru.ct->id, mru.ct->levels, mru.ct->generated, &mru.ct->sampler};
+    CachedTexture& ct = (mru.ct && mru.key == key) ? *mru.ct : (mru = {key, &g_textures[key]}, *mru.ct);
+    if (ct.id && ct.frame_checked == g_frame) return {ct.id, ct.levels, ct.generated, &ct.sampler};
+    uint64_t h64 = hash_bytes_quick(src, bytes);
+    const uint64_t tlut_hash =
+        fmt >= 8 && fmt <= 10 ? hash_bytes(g_tmem + (tlut_off & (sizeof(g_tmem) - 1)), fmt == 8 ? 32 : 512) * 31 : 0;
+    h64 ^= tlut_hash;
     ct.frame_checked = g_frame;
-    if (ct.id && ct.hash == h64) return ct.id;
+    if (ct.id && ct.hash == h64) return {ct.id, ct.levels, ct.generated, &ct.sampler};
     ct.hash = h64;
-    const std::vector<uint32_t> img = decode_texture(src, fmt, w, h, tlut_fmt, tlut_off);
+    ct.sampler.valid = false;
+    const bool reuse_storage = (ct.id != 0 && ct.w == w && ct.h == h && ct.levels == levels && !ct.generated);
     if (!ct.id) gl.GenTextures(1, &ct.id);
+    if (g_gl_cache.active_unit != unit) {
+        gl.ActiveTexture(GL_TEXTURE0 + unit);
+        g_gl_cache.active_unit = unit;
+    }
     gl.BindTexture(GL_TEXTURE_2D, ct.id);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    return ct.id;
+    g_gl_cache.bound_tex[unit] = ct.id;
+    uint64_t dump_hh = 0;
+    if ((g_cfg.hd_textures && !g_hd_available.empty()) || g_cfg.dump_textures) {
+        const uint64_t hh = hd_hash(src, texture_bytes(fmt, w, h), tb.image0, tlut_hash);
+        std::vector<uint32_t> hd;
+        int hw = 0, hgt = 0;
+        if (g_cfg.hd_textures) {
+            if (auto it = g_hd_available.find(hh); it != g_hd_available.end() && load_png(it->second, hd, hw, hgt)) {
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hgt, 0, GL_RGBA, GL_UNSIGNED_BYTE, hd.data());
+                ct.w = hw;
+                ct.h = hgt;
+                ct.levels = 1;
+                ct.generated = g_cfg.mipmaps != 0;  // replacements get a full generated mip chain
+                if (ct.generated) gl.GenerateMipmap(GL_TEXTURE_2D);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, ct.generated ? 1000 : 0);
+                return {ct.id, ct.levels, ct.generated, &ct.sampler};
+            }
+        }
+        if (g_cfg.dump_textures) dump_hh = hh;
+    }
+    static std::vector<uint32_t> decode_buf, decode_scratch;
+    const uint8_t* level_src = src;
+    for (int l = 0; l < levels; ++l) {
+        const int lw = std::max(1, w >> l), lh = std::max(1, h >> l);
+        decode_texture(level_src, fmt, lw, lh, tlut_fmt, tlut_off, decode_buf, decode_scratch);
+        if (l == 0 && dump_hh != 0) dump_texture(dump_hh, decode_buf, lw, lh);
+        if (reuse_storage)
+            gl.TexSubImage2D(GL_TEXTURE_2D, l, 0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, decode_buf.data());
+        else
+            gl.TexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, lw, lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, decode_buf.data());
+        level_src += texture_bytes(fmt, lw, lh);
+    }
+    ct.w = w;
+    ct.h = h;
+    ct.levels = levels;
+    ct.generated = levels == 1 && g_cfg.mipmaps == 2 && w > 1 && h > 1;
+    if (ct.generated) {
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+        gl.GenerateMipmap(GL_TEXTURE_2D);
+    } else {
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    }
+    return {ct.id, ct.levels, ct.generated, &ct.sampler};
 }
 
-void apply_sampler(const TexBinding& tb) {
+// TX_SETMODE0: wrap S/T (bits 0-3), mag linear (4), mip mode (5-6: none / point / linear), min linear (7),
+// LOD bias (9-16, signed, 1/32). TX_SETMODE1: min / max LOD (1/16).
+void apply_sampler(const TexBinding& tb, const BoundTexture& bt) {
+    if (bt.sampler && bt.sampler->valid && bt.sampler->mode0 == tb.mode0 && bt.sampler->mode1 == tb.mode1 &&
+        bt.sampler->aniso == g_cfg.anisotropy)
+        return;
+    if (bt.sampler) {
+        bt.sampler->valid = true;
+        bt.sampler->mode0 = tb.mode0;
+        bt.sampler->mode1 = tb.mode1;
+        bt.sampler->aniso = g_cfg.anisotropy;
+    }
     static const GLint wraps[4] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT, GL_REPEAT};
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wraps[tb.mode0 & 3]);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wraps[(tb.mode0 >> 2) & 3]);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (tb.mode0 >> 4) & 1 ? GL_LINEAR : GL_NEAREST);
-    const uint32_t minf = (tb.mode0 >> 5) & 7;
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (minf == 0 || minf == 2 || minf == 3) ? GL_NEAREST : GL_LINEAR);
+    const bool mag_linear = (tb.mode0 >> 4) & 1, min_linear = (tb.mode0 >> 7) & 1;
+    const uint32_t mip = (tb.mode0 >> 5) & 3;
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_linear ? GL_LINEAR : GL_NEAREST);
+    GLint minf = min_linear ? GL_LINEAR : GL_NEAREST;
+    float min_lod = 0.0f, max_lod = 1000.0f, bias = 0.0f;
+    if (bt.levels > 1) {
+        if (mip == 1) minf = min_linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+        else minf = min_linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
+        min_lod = float(tb.mode1 & 0xFF) / 16.0f;
+        max_lod = float((tb.mode1 >> 8) & 0xFF) / 16.0f;
+        bias = float(int8_t((tb.mode0 >> 9) & 0xFF)) / 32.0f;
+    } else if (bt.generated && min_linear) {
+        minf = GL_LINEAR_MIPMAP_LINEAR;
+    }
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf);
+    gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, min_lod);
+    gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, max_lod);
+    gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, bias);
+    static const float kAniso[5] = {1.0f, 2.0f, 4.0f, 8.0f, 16.0f};
+    const float aniso = (min_linear || mag_linear) ? std::min(kAniso[std::clamp(g_cfg.anisotropy, 0, 4)], g_max_aniso) : 1.0f;
+    gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, aniso);
 }
 
 GLenum blend_factor(uint32_t f, bool is_src) {
@@ -594,13 +1142,18 @@ void dump_frame(int sx, int sy, int sw, int sh) {
         return v;
     }();
     std::string name = "frame_" + std::to_string(g_frame) + ".ppm";
-    if (std::FILE* req = std::fopen("dump_request", "r")) {  // on-demand capture for remote testing
-        std::fclose(req);
-        std::remove("dump_request");
-        name = "live.ppm";
-    } else if (std::find(wanted.begin(), wanted.end(), g_frame) == wanted.end()) {
+    if ((g_frame & 31u) == 0u) {
+        if (std::FILE* req = std::fopen("dump_request", "r")) {  // on-demand capture for remote testing
+            std::fclose(req);
+            std::remove("dump_request");
+            name = "live.ppm";
+            goto do_dump;
+        }
+    }
+    if (std::find(wanted.begin(), wanted.end(), g_frame) == wanted.end()) {
         return;
     }
+do_dump:;
     std::vector<uint8_t> px(size_t(sw) * sh * 4);
     gl.ReadPixels(sx, sy, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     std::ofstream f(name, std::ios::binary);
@@ -610,11 +1163,90 @@ void dump_frame(int sx, int sy, int sw, int sh) {
     std::cout << "[GX] dumped frame " << g_frame << "\n";
 }
 
+
+int msaa_samples(int setting) { return std::clamp(1 << std::clamp(setting, 0, 3), 1, std::max(1, g_max_samples)); }
+
+// Makes the EFB readable: with MSAA, resolves (x, y, w, h) into the single-sample textures. Returns the FBO to read.
+GLuint efb_read_fbo(int x, int y, int w, int h, bool depth) {
+    if (g_samples <= 1) return g_efb_fbo;
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_resolve_fbo);
+    gl.BlitFramebuffer(x, y, x + w, y + h, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT | (depth ? GL_DEPTH_BUFFER_BIT : 0),
+                       GL_NEAREST);
+    return g_resolve_fbo;
+}
+
+// (Re)creates the EFB at an internal resolution and sample count. Single-sample contents are kept (scaled);
+// a multisampled EFB starts cleared (a blit cannot write into it).
+void create_efb(int scale, int samples) {
+    invalidate_gl_cache();
+    scale = std::clamp(scale, 1, 8);
+    const int w = kEfbWidth * scale, h = kEfbHeight * scale;
+    const GLuint color = make_texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    const GLuint depth = make_texture(w, h, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl.Disable(GL_SCISSOR_TEST);
+    const bool kept = g_efb_color != 0;
+    if (kept) {
+        const GLuint src = efb_read_fbo(0, 0, kEfbWidth * g_scale, kEfbHeight * g_scale, true);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, src);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_copy_fbo);
+        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+        gl.BlitFramebuffer(0, 0, kEfbWidth * g_scale, kEfbHeight * g_scale, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        gl.BlitFramebuffer(0, 0, kEfbWidth * g_scale, kEfbHeight * g_scale, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        gl.DeleteTextures(1, &g_efb_color);
+        gl.DeleteTextures(1, &g_efb_depth);
+        std::cout << "[GX] EFB x" << g_scale << " MSAA " << g_samples << " -> x" << scale << " (" << w << "x" << h
+                  << ") MSAA " << samples << "\n";
+    }
+    if (g_ms_color) {
+        gl.DeleteRenderbuffers(1, &g_ms_color);
+        gl.DeleteRenderbuffers(1, &g_ms_depth);
+        g_ms_color = g_ms_depth = 0;
+    }
+    g_efb_color = color;
+    g_efb_depth = depth;
+    g_scale = scale;
+    g_samples = samples;
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g_resolve_fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+    if (samples > 1) {
+        gl.GenRenderbuffers(1, &g_ms_color);
+        gl.BindRenderbuffer(GL_RENDERBUFFER, g_ms_color);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, w, h);
+        gl.GenRenderbuffers(1, &g_ms_depth);
+        gl.BindRenderbuffer(GL_RENDERBUFFER, g_ms_depth);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, w, h);
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_ms_color);
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_ms_depth);
+    } else {
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+    }
+    if (!kept || samples > 1) {
+        gl.ColorMask(1, 1, 1, 1);
+        gl.DepthMask(1);
+        gl.ClearColor(0, 0, 0, 1);
+        gl.ClearDepth(1.0);
+        gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) std::cerr << "[GX] EFB framebuffer incomplete\n";
+}
+
 }  // namespace
 
 bool init() {
     if (g_ready || g_failed) return g_ready;
-    if (const char* s = std::getenv("SWA_EFB_SCALE")) g_scale = std::clamp(std::atoi(s), 1, 8);
+    g_cfg = gfx::get();  // SWA_EFB_SCALE and the other SWA_<KEY> variables override swa_graphics.cfg
+    g_cfg_version = gfx::version();
+    g_scale = std::clamp(g_cfg.efb_scale, 1, 8);
+    if (g_cfg.hd_textures) scan_hd_textures();
     if (const char* s = std::getenv("SWA_NO_VIDEO"); s && s[0] == '1') {
         g_failed = true;
         return false;
@@ -625,67 +1257,113 @@ bool init() {
         return false;
     }
     const GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader);
-    std::string fsrc = kFragmentShader;
-    if (const char* e = std::getenv("SWA_GX_FLAT"); e && e[0] == '1') {
-        fsrc.replace(fsrc.find("    frag = outc;"), 16, "    frag = vec4(1.0, 0.0, 1.0, 1.0);");
-    }
-    const GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc.c_str());
-    g_program = gl.CreateProgram();
-    gl.AttachShader(g_program, vs);
-    gl.AttachShader(g_program, fs);
-    gl.LinkProgram(g_program);
-    GLint linked = 0;
-    gl.GetProgramiv(g_program, GL_LINK_STATUS, &linked);
-    if (!linked) {
-        char log[4096];
-        gl.GetProgramInfoLog(g_program, sizeof(log), nullptr, log);
-        std::cerr << "[GX] program link error:\n" << log << "\n";
+    const GLuint vs_fast1 = compile(GL_VERTEX_SHADER, kVertexShaderFast1);
+    const bool flat_dbg = [] {
+        const char* e = std::getenv("SWA_GX_FLAT");
+        return e && e[0] == '1';
+    }();
+    auto prep_fsrc = [&](const char* base, const char* defines) {
+        std::string s = base;
+        if (flat_dbg) s.replace(s.find("    frag = outc;"), 16, "    frag = vec4(1.0, 0.0, 1.0, 1.0);");
+        if (defines && defines[0]) {
+            if (const size_t pos = s.find("#version 430 core\n"); pos != std::string::npos)
+                s.insert(pos + 18, defines);
+        }
+        return s;
+    };
+    auto load_uniforms = [](GLuint prog, Uniforms& out, bool fast1) {
+        out.num_stages = fast1 ? -1 : gl.GetUniformLocation(prog, "u_num_stages");
+        out.stage = gl.GetUniformLocation(prog, fast1 ? "u_stage0" : "u_stage");
+        out.regs = gl.GetUniformLocation(prog, "u_regs");
+        out.konst = gl.GetUniformLocation(prog, "u_konst");
+        out.swap = fast1 ? -1 : gl.GetUniformLocation(prog, "u_swap");
+        out.alpha_cmp = gl.GetUniformLocation(prog, "u_alpha_cmp");
+        out.tex = gl.GetUniformLocation(prog, fast1 ? "u_tex0" : "u_tex");
+        out.fog = gl.GetUniformLocation(prog, "u_fog");
+        out.num_ind = fast1 ? -1 : gl.GetUniformLocation(prog, "u_num_ind");
+        out.iref = fast1 ? -1 : gl.GetUniformLocation(prog, "u_iref");
+        out.ind_ss = fast1 ? -1 : gl.GetUniformLocation(prog, "u_ind_ss");
+        out.ind_mtx = fast1 ? -1 : gl.GetUniformLocation(prog, "u_ind_mtx");
+        out.ind_cmd = fast1 ? -1 : gl.GetUniformLocation(prog, "u_ind_cmd");
+        out.texsize = fast1 ? -1 : gl.GetUniformLocation(prog, "u_texsize");
+        out.fog_color = gl.GetUniformLocation(prog, "u_fog_color");
+        gl.UseProgram(prog);
+        if (fast1) {
+            gl.Uniform1i(out.tex, 0);
+        } else {
+            const GLint units[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            gl.Uniform1iv(out.tex, 8, units);
+        }
+    };
+    auto link_prog = [&](ProgKind kind, GLuint vsh, const char* fbase, const char* defines, bool fast1) {
+        const std::string fsrc = prep_fsrc(fbase, defines);
+        const GLuint fsh = compile(GL_FRAGMENT_SHADER, fsrc.c_str());
+        if (!fsh) return false;
+        const GLuint p = gl.CreateProgram();
+        gl.AttachShader(p, vsh);
+        gl.AttachShader(p, fsh);
+        gl.LinkProgram(p);
+        GLint ok = 0;
+        gl.GetProgramiv(p, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[4096];
+            gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
+            std::cerr << "[GX] program link error (" << int(kind) << "):\n" << log << "\n";
+            return false;
+        }
+        g_progs[kind] = p;
+        load_uniforms(p, g_u[kind], fast1);
+        return true;
+    };
+    if (!link_prog(PROG_FULL, vs, kFragmentShader, "", false)) {
         g_failed = true;
         return false;
     }
-    u.num_stages = gl.GetUniformLocation(g_program, "u_num_stages");
-    u.stage = gl.GetUniformLocation(g_program, "u_stage");
-    u.regs = gl.GetUniformLocation(g_program, "u_regs");
-    u.konst = gl.GetUniformLocation(g_program, "u_konst");
-    u.swap = gl.GetUniformLocation(g_program, "u_swap");
-    u.alpha_cmp = gl.GetUniformLocation(g_program, "u_alpha_cmp");
-    u.tex = gl.GetUniformLocation(g_program, "u_tex");
+    link_prog(PROG_FULL_EZ, vs, kFragmentShader, "#define OPAQUE_EARLY_Z\n", false);
+    link_prog(PROG_NOIND, vs, kFragmentShader, "#define NO_INDIRECT\n", false);
+    link_prog(PROG_NOIND_EZ, vs, kFragmentShader, "#define NO_INDIRECT\n#define OPAQUE_EARLY_Z\n", false);
+    link_prog(PROG_FAST1, vs_fast1, kFragmentShaderFast1, "", true);
+    link_prog(PROG_FAST1_EZ, vs_fast1, kFragmentShaderFast1, "#define OPAQUE_EARLY_Z\n", true);
+    gl.UseProgram(g_progs[PROG_FULL]);
+    gl.GetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &g_max_aniso);
+    gl.GetError();  // GL_MAX_TEXTURE_MAX_ANISOTROPY is core only since 4.6
+    g_max_aniso = std::max(g_max_aniso, 1.0f);
 
-    gl.GenVertexArrays(1, &g_vao);
-    gl.BindVertexArray(g_vao);
-    gl.GenBuffers(1, &g_vbo);
-    gl.BindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    gl.GenVertexArrays(kNumVbos, g_vaos);
+    gl.GenBuffers(kNumVbos, g_vbos);
     const GLsizei stride = sizeof(Vertex);
-    gl.EnableVertexAttribArray(0);
-    gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Vertex, pos)));
-    gl.EnableVertexAttribArray(1);
-    gl.VertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Vertex, col0)));
-    gl.EnableVertexAttribArray(2);
-    gl.VertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Vertex, col1)));
-    for (int i = 0; i < 8; ++i) {
-        gl.EnableVertexAttribArray(3 + i);
-        gl.VertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride,
-                               reinterpret_cast<void*>(offsetof(Vertex, tc) + sizeof(float) * 3 * i));
+    for (int v = 0; v < kNumVbos; ++v) {
+        gl.BindVertexArray(g_vaos[v]);
+        gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[v]);
+        gl.EnableVertexAttribArray(0);
+        gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Vertex, pos)));
+        gl.EnableVertexAttribArray(1);
+        gl.VertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Vertex, col0)));
+        gl.EnableVertexAttribArray(2);
+        gl.VertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Vertex, col1)));
+        for (int i = 0; i < 8; ++i) {
+            gl.EnableVertexAttribArray(3 + i);
+            gl.VertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride,
+                                   reinterpret_cast<void*>(offsetof(Vertex, tc) + sizeof(float) * 3 * i));
+        }
     }
+    gl.BindVertexArray(g_vaos[0]);
+    gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[0]);
 
-    g_efb_color = make_texture(kEfbWidth * g_scale, kEfbHeight * g_scale, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
-    g_efb_depth = make_texture(kEfbWidth * g_scale, kEfbHeight * g_scale, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT,
-                               GL_UNSIGNED_INT);
+    gl.GetIntegerv(GL_MAX_SAMPLES, &g_max_samples);
     gl.GenFramebuffers(1, &g_efb_fbo);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_efb_color, 0);
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_efb_depth, 0);
-    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        std::cerr << "[GX] EFB framebuffer incomplete\n";
-    }
+    gl.GenFramebuffers(1, &g_resolve_fbo);
     gl.GenFramebuffers(1, &g_copy_fbo);
-    gl.ClearColor(0, 0, 0, 1);
-    gl.ClearDepth(1.0);
-    gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    create_efb(g_scale, msaa_samples(g_cfg.msaa));
 
     const uint32_t white = 0xFFFFFFFFu;
     g_white = make_texture(1, 1, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
     gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    for (int i = 0; i < 8; ++i) {
+        gl.ActiveTexture(GL_TEXTURE0 + i);
+        gl.BindTexture(GL_TEXTURE_2D, g_white);
+    }
+    gl.ActiveTexture(GL_TEXTURE0);
     g_ready = true;
     std::cout << "[GX] OpenGL renderer ready (EFB x" << g_scale << ")\n";
     if (const char* e = std::getenv("SWA_GX_SELFTEST"); e && e[0] == '1') {
@@ -717,9 +1395,39 @@ void flush_batch();
 
 bool available() { return g_ready; }
 
+const gfx::GfxConfig& config() { return g_cfg; }
+
+void note_projection(float p0, float p2, float p4, float p5, float zr, float zf, size_t weight) {
+    for (ProjCandidate& c : g_proj_candidates) {
+        if (c.p.p0 == p0 && c.p.p2 == p2 && c.p.p4 == p4 && c.p.p5 == p5 && c.p.zr == zr && c.p.zf == zf) {
+            c.weight += weight;
+            return;
+        }
+    }
+    if (g_proj_candidates.size() >= 16) return;
+    post::SceneDepth d;
+    d.p0 = p0;
+    d.p2 = p2;
+    d.p4 = p4;
+    d.p5 = p5;
+    d.zr = zr;
+    d.zf = zf;
+    d.valid = true;
+    g_proj_candidates.push_back({d, weight});
+}
+
+bool input_captured() { return ui::captures_input(); }
+
+bool pad_button(int button) { return g_ready && g_pad && sdl.GameControllerGetButton(g_pad, button) != 0; }
+
+float pad_axis(int axis) { return g_ready && g_pad ? sdl.GameControllerGetAxis(g_pad, axis) / 32767.0f : 0.0f; }
+
+bool key_held(int scancode) { return g_ready && sdl.GetKeyboardState(nullptr)[scancode] != 0; }
+
 void release_context() {
     if (g_ready && g_context_thread == std::this_thread::get_id()) {
         flush_batch();
+        invalidate_gl_cache();
         sdl.GL_MakeCurrent(g_window, nullptr);
         g_context_thread = std::thread::id();
     }
@@ -730,17 +1438,27 @@ void acquire_context() {
 }
 
 bool same_tex(const TexBinding& a, const TexBinding& b) {
-    return a.used == b.used && (!a.used || (a.mode0 == b.mode0 && a.image0 == b.image0 && a.image3 == b.image3 && a.tlut == b.tlut));
+    return a.used == b.used &&
+           (!a.used || (a.mode0 == b.mode0 && a.mode1 == b.mode1 && a.image0 == b.image0 && a.image3 == b.image3 && a.tlut == b.tlut));
 }
 
 bool same_state(const DrawState& a, const DrawState& b) {
-    if (a.num_stages != b.num_stages || a.alpha_compare != b.alpha_compare || a.blend != b.blend || a.zmode != b.zmode || a.cull != b.cull ||
-        a.stages != b.stages || a.regs != b.regs || a.konst != b.konst || a.swap != b.swap)
+    if (a.state_gen != 0 && a.state_gen == b.state_gen) return true;
+    if (!same_tex(a.tex[0], b.tex[0]) || a.blend != b.blend || a.zmode != b.zmode || a.num_stages != b.num_stages ||
+        a.alpha_compare != b.alpha_compare || a.cull != b.cull || a.num_ind != b.num_ind)
         return false;
+    for (int i = 1; i < 8; ++i)
+        if (!same_tex(a.tex[i], b.tex[i])) return false;
+    for (int i = 0; i < a.num_stages; ++i)
+        if (a.stages[size_t(i)] != b.stages[size_t(i)]) return false;
+    if (a.regs != b.regs || a.konst != b.konst || a.swap != b.swap || a.fog != b.fog) return false;
+    if (a.num_ind > 0) {
+        if (a.iref != b.iref || a.ind_ss != b.ind_ss || a.ind_mtx != b.ind_mtx) return false;
+        for (int i = 0; i < a.num_stages; ++i)
+            if (a.ind_cmd[size_t(i)] != b.ind_cmd[size_t(i)]) return false;
+    }
     for (int i = 0; i < 4; ++i)
         if (a.scissor[i] != b.scissor[i]) return false;
-    for (int i = 0; i < 8; ++i)
-        if (!same_tex(a.tex[i], b.tex[i])) return false;
     return true;
 }
 
@@ -758,80 +1476,260 @@ void flush_batch() {
     g_batch.clear();
 }
 
-void draw_triangles(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>& verts) {
-    if (!g_ready || verts.empty()) return;
+std::vector<Vertex>* batch_begin(WiiMemory& mem, const DrawState& st, size_t reserve_extra) {
+    if (!g_ready) return nullptr;
+    if (g_batch.capacity() < 4096) g_batch.reserve(4096);
     if (!g_batch.empty() && (g_batch_mem != &mem || !same_state(st, g_batch_state))) flush_batch();
     if (g_batch.empty()) {
         g_batch_state = st;
         g_batch_mem = &mem;
     }
-    g_batch.insert(g_batch.end(), verts.begin(), verts.end());
+    if (reserve_extra > 0 && g_batch.capacity() < g_batch.size() + reserve_extra)
+        g_batch.reserve(g_batch.size() + reserve_extra);
+    return &g_batch;
+}
+
+void draw_triangles(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>& verts) {
+    if (verts.empty()) return;
+    if (auto* b = batch_begin(mem, st, verts.size())) b->insert(b->end(), verts.begin(), verts.end());
+}
+
+// Streaming 4-VBO rotating ring: avoids GPU stalls and buffer reallocations across draw calls
+constexpr size_t kVboCapacityVerts = 65536;  // ~10 MB per VBO
+size_t g_vbo_cursor = 0;
+
+bool opaque_alpha_cmp(uint32_t ac) {
+    const uint32_t c0 = (ac >> 16) & 7u, c1 = (ac >> 19) & 7u, op = (ac >> 22) & 3u;
+    return (op == 0u && c0 == 7u && c1 == 7u) ||
+           (op == 1u && (c0 == 7u || c1 == 7u)) ||
+           (op == 3u && ((c0 == 7u && c1 == 7u) || (c0 == 0u && c1 == 0u)));
+}
+
+bool is_fast1_state(const DrawState& st, int nind) {
+    if (st.num_stages != 1 || nind != 0) return false;
+    const uint32_t cenv = st.stages[0][0], aenv = st.stages[0][1], ord = st.stages[0][2];
+    if (((cenv >> 16) & 3u) == 3u || ((aenv >> 16) & 3u) == 3u) return false;
+    if (((cenv >> 22) & 3u) != 0u || ((aenv >> 22) & 3u) != 0u) return false;
+    const bool need_tex = ((ord >> 6) & 1u) != 0u;
+    if (need_tex && ((ord & 7u) != 0u || ((ord >> 3) & 7u) != 0u)) return false;
+    if (((ord >> 7) & 7u) == 1u) return false;
+    static constexpr std::array<uint32_t, 4> kIdSwap = {0u, 1u, 2u, 3u};
+    if (st.swap[aenv & 3u] != kIdSwap) return false;
+    if (need_tex && st.swap[(aenv >> 2) & 3u] != kIdSwap) return false;
+    return true;
 }
 
 void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>& verts) {
     make_current();
-    gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
-    gl.Viewport(0, 0, kEfbWidth * g_scale, kEfbHeight * g_scale);
-    gl.UseProgram(g_program);
-    gl.BindVertexArray(g_vao);
+    const bool fresh = !g_gl_cache.valid;
+    const int nind = g_cfg.indirect != 0 ? std::min(st.num_ind, 4) : 0;
+    const bool opaque = opaque_alpha_cmp(st.alpha_compare);
+    ProgKind want = (opaque && g_progs[PROG_FULL_EZ] != 0) ? PROG_FULL_EZ : PROG_FULL;
+    if (is_fast1_state(st, nind) && g_progs[opaque ? PROG_FAST1_EZ : PROG_FAST1] != 0)
+        want = opaque ? PROG_FAST1_EZ : PROG_FAST1;
+    else if (nind == 0 && g_progs[opaque ? PROG_NOIND_EZ : PROG_NOIND] != 0)
+        want = opaque ? PROG_NOIND_EZ : PROG_NOIND;
+    const bool is_fast1 = (want == PROG_FAST1 || want == PROG_FAST1_EZ);
+    const bool prog_switched = fresh || g_gl_cache.cur_prog != int(want);
+    const bool ufresh = fresh || prog_switched;
+    const Uniforms& cur_u = g_u[want];
+    if (fresh) {
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+        gl.Viewport(0, 0, kEfbWidth * g_scale, kEfbHeight * g_scale);
+        gl.BindVertexArray(g_vaos[g_vbo_idx]);
+        gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[g_vbo_idx]);
+        // Culling (GENMODE) is done on the CPU by the decoder (gx.cpp), when enabled in the settings
+        gl.Disable(GL_CULL_FACE);
+        gl.Enable(GL_SCISSOR_TEST);
+        for (int i = 0; i < 8; ++i) g_gl_cache.bound_tex[i] = 0;
+    }
+    if (prog_switched) {
+        gl.UseProgram(g_progs[want]);
+        g_gl_cache.cur_prog = int(want);
+    }
 
-    gl.Uniform1i(u.num_stages, st.num_stages);
-    gl.Uniform4uiv(u.stage, 16, &st.stages[0][0]);
-    gl.Uniform4fv(u.regs, 4, &st.regs[0][0]);
-    gl.Uniform4fv(u.konst, 4, &st.konst[0][0]);
-    gl.Uniform4uiv(u.swap, 4, &st.swap[0][0]);
-    gl.Uniform1ui(u.alpha_cmp, st.alpha_compare);
-    const GLint units[8] = {0, 1, 2, 3, 4, 5, 6, 7};
-    gl.Uniform1iv(u.tex, 8, units);
-    for (int i = 0; i < 8; ++i) {
-        gl.ActiveTexture(GL_TEXTURE0 + i);
-        if (st.tex[i].used) {
-            gl.BindTexture(GL_TEXTURE_2D, bind_texture(mem, st.tex[i]));
-            apply_sampler(st.tex[i]);
-        } else {
-            gl.BindTexture(GL_TEXTURE_2D, g_white);
+    if (!is_fast1 && (ufresh || g_gl_cache.num_stages != st.num_stages)) {
+        gl.Uniform1i(cur_u.num_stages, st.num_stages);
+        g_gl_cache.num_stages = st.num_stages;
+    }
+    bool stages_changed = ufresh;
+    if (!stages_changed) {
+        for (int i = 0; i < st.num_stages; ++i) {
+            if (g_gl_cache.stages[size_t(i)] != st.stages[size_t(i)]) {
+                stages_changed = true;
+                break;
+            }
         }
     }
-    gl.ActiveTexture(GL_TEXTURE0);
+    if (stages_changed) {
+        gl.Uniform4uiv(cur_u.stage, is_fast1 ? 1 : st.num_stages, &st.stages[0][0]);
+        for (int i = 0; i < st.num_stages; ++i) g_gl_cache.stages[size_t(i)] = st.stages[size_t(i)];
+    }
+    if (ufresh || g_gl_cache.regs != st.regs) {
+        gl.Uniform4fv(cur_u.regs, 4, &st.regs[0][0]);
+        g_gl_cache.regs = st.regs;
+    }
+    if (ufresh || g_gl_cache.konst != st.konst) {
+        gl.Uniform4fv(cur_u.konst, 4, &st.konst[0][0]);
+        g_gl_cache.konst = st.konst;
+    }
+    if (!is_fast1 && (ufresh || g_gl_cache.swap != st.swap)) {
+        gl.Uniform4uiv(cur_u.swap, 4, &st.swap[0][0]);
+        g_gl_cache.swap = st.swap;
+    }
+    if (!opaque && (ufresh || g_gl_cache.alpha_cmp != st.alpha_compare)) {
+        gl.Uniform1ui(cur_u.alpha_cmp, st.alpha_compare);
+        g_gl_cache.alpha_cmp = st.alpha_compare;
+    }
+    const int tex_limit = is_fast1 ? 1 : 8;
+    for (int i = 0; i < tex_limit; ++i) {
+        if (!st.tex[i].used) continue;
+        const BoundTexture bt = bind_texture(mem, st.tex[i], i);
+        const bool need_bind = fresh || g_gl_cache.bound_tex[i] != bt.id;
+        const bool need_sampler = !bt.sampler || !bt.sampler->valid || bt.sampler->mode0 != st.tex[i].mode0 ||
+                                  bt.sampler->mode1 != st.tex[i].mode1 || bt.sampler->aniso != g_cfg.anisotropy;
+        if (need_bind || need_sampler) {
+            if (g_gl_cache.active_unit != i) {
+                gl.ActiveTexture(GL_TEXTURE0 + i);
+                g_gl_cache.active_unit = i;
+            }
+            gl.BindTexture(GL_TEXTURE_2D, bt.id);
+            g_gl_cache.bound_tex[i] = bt.id;
+            if (need_sampler) apply_sampler(st.tex[i], bt);
+        }
+    }
 
-    // Culling (GENMODE): the models rely on it, e.g. mirrored limbs (negative scale) flip the cull mode.
-    // Experimental (broke every scene in both orientations): off unless SWA_CULL=1, SWA_CULL_FLIP=1 swaps faces.
-    static const bool no_cull = std::getenv("SWA_CULL") == nullptr;
-    static const bool cull_flip = std::getenv("SWA_CULL_FLIP") != nullptr;
-    if (st.cull == 3 && !no_cull) return;  // GX_CULL_ALL: nothing is drawn
-    if (st.cull == 0 || no_cull) {
-        gl.Disable(GL_CULL_FACE);
-    } else {
-        gl.Enable(GL_CULL_FACE);
-        gl.FrontFace(cull_flip ? GL_CCW : GL_CW);
-        gl.CullFace(st.cull == 1 ? GL_BACK : GL_FRONT);
+    // Fog (BP 0xEE-0xF2): A and C are 20-bit floats (11-bit mantissa, 8-bit exponent, sign)
+    if (ufresh || g_gl_cache.fog_enabled != g_cfg.fog || g_gl_cache.fog != st.fog) {
+        const auto fog_float = [](uint32_t v) { return ((v >> 19) & 1u) << 31 | ((v >> 11) & 0xFFu) << 23 | (v & 0x7FFu) << 12; };
+        const uint32_t fsel = g_cfg.fog ? (st.fog[3] >> 21) & 7u : 0u;
+        const GLuint fog[4] = {fog_float(st.fog[0]), fog_float(st.fog[3]), st.fog[1] & 0xFFFFFFu,
+                               (st.fog[2] & 31u) | (((st.fog[3] >> 20) & 1u) << 5) | (fsel << 6)};
+        gl.Uniform4uiv(cur_u.fog, 1, fog);
+        gl.Uniform4f(cur_u.fog_color, float((st.fog[4] >> 16) & 255) / 255.0f, float((st.fog[4] >> 8) & 255) / 255.0f,
+                     float(st.fog[4] & 255) / 255.0f, 1.0f);
+        g_gl_cache.fog = st.fog;
+        g_gl_cache.fog_enabled = g_cfg.fog;
+    }
+
+    // Indirect texturing: only used in PROG_FULL(_EZ) when nind > 0, with per-field caching
+    if (want == PROG_FULL || want == PROG_FULL_EZ) {
+        if (ufresh || g_gl_cache.num_ind != nind) {
+            gl.Uniform1i(cur_u.num_ind, nind);
+            g_gl_cache.num_ind = nind;
+        }
+        if (nind > 0) {
+            const bool iref_chg = ufresh || !g_gl_cache.ind_valid || g_gl_cache.iref != st.iref;
+            if (iref_chg) {
+                gl.Uniform1ui(cur_u.iref, st.iref);
+                g_gl_cache.iref = st.iref;
+            }
+            if (ufresh || !g_gl_cache.ind_valid || g_gl_cache.ind_ss != st.ind_ss) {
+                gl.Uniform1uiv(cur_u.ind_ss, 2, st.ind_ss.data());
+                g_gl_cache.ind_ss = st.ind_ss;
+            }
+            bool cmd_chg = ufresh || !g_gl_cache.ind_valid;
+            if (!cmd_chg) {
+                for (int i = 0; i < st.num_stages; ++i)
+                    if (g_gl_cache.ind_cmd[size_t(i)] != st.ind_cmd[size_t(i)]) { cmd_chg = true; break; }
+            }
+            if (cmd_chg) {
+                gl.Uniform1uiv(cur_u.ind_cmd, st.num_stages, st.ind_cmd.data());
+                for (int i = 0; i < st.num_stages; ++i) g_gl_cache.ind_cmd[size_t(i)] = st.ind_cmd[size_t(i)];
+            }
+            if (ufresh || !g_gl_cache.ind_valid || g_gl_cache.ind_mtx != st.ind_mtx) {
+                float mtx[6][4];
+                const auto s11 = [](uint32_t v) {
+                    int x = int(v & 0x7FF);
+                    if (x & 0x400) x -= 0x800;
+                    return float(x) / 1024.0f;
+                };
+                for (int m = 0; m < 3; ++m) {
+                    const uint32_t a = st.ind_mtx[size_t(m * 3)], b = st.ind_mtx[size_t(m * 3 + 1)], c = st.ind_mtx[size_t(m * 3 + 2)];
+                    const int scale = int(((a >> 22) & 3) | (((b >> 22) & 3) << 2) | (((c >> 22) & 3) << 4)) - 17;
+                    const float pow2s = std::ldexp(1.0f, scale);
+                    const float r0[4] = {s11(a), s11(b), s11(c), pow2s};
+                    const float r1[4] = {s11(a >> 11), s11(b >> 11), s11(c >> 11), pow2s};
+                    std::memcpy(mtx[m * 2], r0, sizeof(r0));
+                    std::memcpy(mtx[m * 2 + 1], r1, sizeof(r1));
+                }
+                gl.Uniform4fv(cur_u.ind_mtx, 6, &mtx[0][0]);
+                g_gl_cache.ind_mtx = st.ind_mtx;
+            }
+            bool ts_chg = ufresh || !g_gl_cache.ind_valid;
+            if (!ts_chg) {
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t v = st.tex[i].used ? (st.tex[i].image0 & 0xFFFFFu) : 0u;
+                    if (g_gl_cache.ind_tex_img0[size_t(i)] != v) { ts_chg = true; break; }
+                }
+            }
+            if (ts_chg) {
+                float sizes[8][2];
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t v = st.tex[i].used ? (st.tex[i].image0 & 0xFFFFFu) : 0u;
+                    g_gl_cache.ind_tex_img0[size_t(i)] = v;
+                    sizes[i][0] = st.tex[i].used ? float((v & 0x3FF) + 1) : 1.0f;
+                    sizes[i][1] = st.tex[i].used ? float(((v >> 10) & 0x3FF) + 1) : 1.0f;
+                }
+                gl.Uniform2fv(cur_u.texsize, 8, &sizes[0][0]);
+            }
+            g_gl_cache.ind_valid = true;
+        }
     }
 
     // PE state
     const uint32_t b = st.blend;
-    if (b & 1) {
-        gl.Enable(GL_BLEND);
-        gl.BlendEquation((b >> 11) & 1 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
-        if ((b >> 11) & 1) gl.BlendFunc(GL_ONE, GL_ONE);
-        else gl.BlendFunc(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false));
-    } else {
-        gl.Disable(GL_BLEND);
+    if (fresh || g_gl_cache.blend != b) {
+        if (b & 1) {
+            gl.Enable(GL_BLEND);
+            gl.BlendEquation((b >> 11) & 1 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
+            if ((b >> 11) & 1) gl.BlendFunc(GL_ONE, GL_ONE);
+            else gl.BlendFunc(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false));
+        } else {
+            gl.Disable(GL_BLEND);
+        }
+        gl.ColorMask((b >> 3) & 1, (b >> 3) & 1, (b >> 3) & 1, (b >> 4) & 1);
+        g_gl_cache.blend = b;
     }
-    gl.ColorMask((b >> 3) & 1, (b >> 3) & 1, (b >> 3) & 1, (b >> 4) & 1);
-    if (st.zmode & 1) {
-        gl.Enable(GL_DEPTH_TEST);
-        gl.DepthFunc(kCompare[(st.zmode >> 1) & 7]);
-    } else {
-        gl.Disable(GL_DEPTH_TEST);
+    if (fresh || g_gl_cache.zmode != st.zmode) {
+        if (st.zmode & 1) {
+            gl.Enable(GL_DEPTH_TEST);
+            gl.DepthFunc(kCompare[(st.zmode >> 1) & 7]);
+        } else {
+            gl.Disable(GL_DEPTH_TEST);
+        }
+        gl.DepthMask((st.zmode >> 4) & 1);
+        g_gl_cache.zmode = st.zmode;
     }
-    gl.DepthMask((st.zmode >> 4) & 1);
-    gl.Enable(GL_DEPTH_CLAMP);  // GX geometry often sits exactly on the near plane
-    gl.Enable(GL_SCISSOR_TEST);
-    set_efb_scissor(st.scissor[0], st.scissor[1], st.scissor[2], st.scissor[3]);
+    // GX geometry often sits exactly on the near plane: clamped by default, clipped on request
+    if (fresh || g_gl_cache.near_clip != g_cfg.near_clip) {
+        if (g_cfg.near_clip) gl.Disable(GL_DEPTH_CLAMP);
+        else gl.Enable(GL_DEPTH_CLAMP);
+        g_gl_cache.near_clip = g_cfg.near_clip;
+    }
+    if (fresh || std::memcmp(g_gl_cache.scissor, st.scissor, sizeof(st.scissor)) != 0) {
+        set_efb_scissor(st.scissor[0], st.scissor[1], st.scissor[2], st.scissor[3]);
+        std::memcpy(g_gl_cache.scissor, st.scissor, sizeof(st.scissor));
+    }
+    g_gl_cache.valid = true;
 
-    gl.BindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(Vertex)), verts.data(), GL_STREAM_DRAW);
-    gl.DrawArrays(GL_TRIANGLES, 0, GLsizei(verts.size()));
+    const size_t n = verts.size();
+    if (!g_vbo_allocated[g_vbo_idx] || n > kVboCapacityVerts) {
+        const size_t cap = std::max(kVboCapacityVerts, n);
+        gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(cap * sizeof(Vertex)), nullptr, GL_STREAM_DRAW);
+        g_vbo_allocated[g_vbo_idx] = (cap == kVboCapacityVerts);
+        g_vbo_cursor = 0;
+    } else if (g_vbo_cursor + n > kVboCapacityVerts) {
+        g_vbo_idx = (g_vbo_idx + 1) & (kNumVbos - 1);
+        gl.BindVertexArray(g_vaos[g_vbo_idx]);
+        gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[g_vbo_idx]);
+        gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(kVboCapacityVerts * sizeof(Vertex)), nullptr, GL_STREAM_DRAW);
+        g_vbo_allocated[g_vbo_idx] = true;
+        g_vbo_cursor = 0;
+    }
+    gl.BufferSubData(GL_ARRAY_BUFFER, GLintptr(g_vbo_cursor * sizeof(Vertex)), GLsizeiptr(n * sizeof(Vertex)), verts.data());
+    gl.DrawArrays(GL_TRIANGLES, GLint(g_vbo_cursor), GLsizei(n));
+    g_vbo_cursor += n;
 }
 
 void load_tlut(WiiMemory& mem, uint32_t src_addr, uint32_t tmem_offset, uint32_t bytes) {
@@ -841,9 +1739,30 @@ void load_tlut(WiiMemory& mem, uint32_t src_addr, uint32_t tmem_offset, uint32_t
     for (uint32_t i = 0; i < bytes; ++i) g_tmem[(tmem_offset + i) & (sizeof(g_tmem) - 1)] = src[i];
 }
 
+// Picks up settings changed in the menu (between two frames) or controller-type hot-swap
+void apply_config() {
+    if (g_hd_rescan.exchange(false) && g_cfg.hd_textures) {
+        flush_batch();
+        scan_hd_textures();
+        drop_texture_cache();
+    }
+    const uint64_t v = gfx::version();
+    if (v == g_cfg_version) return;
+    flush_batch();
+    const gfx::GfxConfig old = g_cfg;
+    g_cfg = gfx::get();
+    g_cfg_version = v;
+    if (g_cfg.efb_scale != g_scale || msaa_samples(g_cfg.msaa) != g_samples)
+        create_efb(g_cfg.efb_scale, msaa_samples(g_cfg.msaa));
+    if (g_cfg.mipmaps != old.mipmaps || g_cfg.hd_textures != old.hd_textures || g_cfg.dump_textures != old.dump_textures)
+        drop_texture_cache();
+    if (g_cfg.hd_textures && !old.hd_textures) scan_hd_textures();
+}
+
 void efb_copy(WiiMemory&, const CopyParams& cp) {
     if (!g_ready) return;
     flush_batch();
+    invalidate_gl_cache();
     make_current();
     const int sx = cp.src_x * g_scale, sy = (kEfbHeight - cp.src_y - cp.height) * g_scale;
     const int sw = cp.width * g_scale, sh = cp.height * g_scale;
@@ -859,13 +1778,31 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
             vw = int(dh * aspect);
         }
         const int vx = (dw - vw) / 2, vy = (dh - vh) / 2;
-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
+        const bool ssao = g_cfg.ssao && g_cfg.ssao_strength > 0;
+        const GLuint rd = efb_read_fbo(sx, sy, sw, sh, ssao);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, rd);
+        dump_frame(sx, sy, sw, sh);
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         gl.ColorMask(1, 1, 1, 1);
         gl.ClearColor(0, 0, 0, 1);
         gl.Clear(GL_COLOR_BUFFER_BIT);
-        gl.BlitFramebuffer(sx, sy, sx + sw, sy + sh, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-        dump_frame(sx, sy, sw, sh);
+        if (post::wanted(g_cfg)) {
+            size_t best = 0;
+            for (const ProjCandidate& c : g_proj_candidates)
+                if (c.weight > best) {
+                    best = c.weight;
+                    g_proj_last = c.p;
+                }
+            post::SceneDepth depth = g_proj_last;
+            depth.tex = g_efb_depth;
+            depth.valid = depth.valid && ssao;
+            post::present(rd, depth, sx, sy, sw, sh, vx, vy, vw, vh, g_cfg);
+        } else {
+            gl.BlitFramebuffer(sx, sy, sx + sw, sy + sh, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        }
+        g_proj_candidates.clear();
+        ui::update();
+        ui::draw(dw, dh);
         sdl.GL_SwapWindow(g_window);
         ++g_frame;
         static auto fps_start = std::chrono::steady_clock::now();
@@ -885,13 +1822,14 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
     } else {
         const int tw = cp.half_scale ? cp.width / 2 : cp.width, th = cp.half_scale ? cp.height / 2 : cp.height;
         EfbCopyTexture& t = g_efb_copies[cp.dest_addr];
-        if (!t.id || t.w != tw || t.h != th) {
+        if (!t.id || t.w != tw || t.h != th || t.scale != g_scale) {
             if (t.id) gl.DeleteTextures(1, &t.id);
             t.id = make_texture(tw * g_scale, th * g_scale, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
             t.w = tw;
             t.h = th;
+            t.scale = g_scale;
         }
-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, efb_read_fbo(sx, sy, sw, sh, false));
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_copy_fbo);
         gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
         // GX textures are top-down, GL textures bottom-up: flip while copying
@@ -909,7 +1847,39 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         gl.Clear((cp.color_update || cp.alpha_update ? GL_COLOR_BUFFER_BIT : 0) |
                  (cp.z_update ? GL_DEPTH_BUFFER_BIT : 0));
     }
+    if (cp.to_xfb) apply_config();
 }
+
+static PadType detect_pad_type(void* pad) {
+    if (const char* env = std::getenv("SWA_PAD_TYPE")) {
+        std::string v = env;
+        for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "ps" || v == "playstation") return PadType::PlayStation;
+        if (v == "xbox") return PadType::Xbox;
+    }
+    if (!pad) return PadType::None;
+    if (sdl.GameControllerGetType) {
+        const int t = sdl.GameControllerGetType(pad);
+        if (t == 3 || t == 4 || t == 7) return PadType::PlayStation;  // PS3 / PS4 / PS5
+        if (t == 1 || t == 2) return PadType::Xbox;                    // Xbox 360 / Xbox One
+    }
+    if (sdl.GameControllerGetVendor && sdl.GameControllerGetVendor(pad) == 0x054Cu) {
+        return PadType::PlayStation;  // Sony Interactive Entertainment USB/BT VID
+    }
+    if (sdl.GameControllerName) {
+        const char* raw = sdl.GameControllerName(pad);
+        if (raw) {
+            std::string name = raw;
+            for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+            for (const char* kw : {"playstation", "dualshock", "dualsense", "sony", "ps3", "ps4", "ps5", "sixaxis"}) {
+                if (name.find(kw) != std::string::npos) return PadType::PlayStation;
+            }
+        }
+    }
+    return PadType::Xbox;
+}
+
+PadType pad_type() { return g_pad_type.load(); }
 
 bool pump_events() {
     if (!g_ready) return !g_quit;
@@ -918,12 +1888,18 @@ bool pump_events() {
         uint32_t type;
         std::memcpy(&type, ev, 4);
         if (type == SDL_QUIT_EVENT) g_quit = true;
+        if (type == SDL_KEYDOWN_EVENT) {  // SDL_KeyboardEvent: repeat at 13, keysym.scancode at 16
+            int32_t scancode;
+            std::memcpy(&scancode, ev + 16, 4);
+            ui::on_key(scancode, ev[13] != 0);
+        }
     }
     // Pick up controllers connected at any time; drop one that was unplugged
     if (sdl.GameControllerOpen && sdl.NumJoysticks) {
         if (g_pad && !sdl.GameControllerGetAttached(g_pad)) {
             sdl.GameControllerClose(g_pad);
             g_pad = nullptr;
+            if (g_pad_type.exchange(PadType::None) != PadType::None) g_hd_rescan.store(true);
             std::cout << "[Input] controller disconnected\n";
         }
         static int scan = 0;
@@ -931,7 +1907,11 @@ bool pump_events() {
             for (int i = 0; i < sdl.NumJoysticks(); ++i) {
                 if (!sdl.IsGameController(i)) continue;
                 if ((g_pad = sdl.GameControllerOpen(i))) {
-                    std::cout << "[Input] controller: " << sdl.GameControllerName(g_pad) << "\n";
+                    const PadType pt = detect_pad_type(g_pad);
+                    if (g_pad_type.exchange(pt) != pt) g_hd_rescan.store(true);
+                    const char* cname = sdl.GameControllerName ? sdl.GameControllerName(g_pad) : nullptr;
+                    std::cout << "[Input] controller: " << (cname ? cname : "unknown")
+                              << (pt == PadType::PlayStation ? " (PlayStation)" : " (Xbox)") << "\n";
                     break;
                 }
             }
@@ -943,12 +1923,21 @@ bool pump_events() {
 // Derived from the gamepad by wpad_buttons() (called first by every KPADRead)
 bool g_pad_shake = false, g_pad_nunchuk_shake = false;
 float g_pad_stick_x = 0.0f;  // quick step override of the Nunchuk stick (0 = none)
-bool g_pad_stick_set = false;  // Werehog dash override of the whole stick
-float g_pad_stick_ox = 0.0f, g_pad_stick_oy = 0.0f;
 std::atomic<bool> g_werehog{false};
 
-void set_werehog(bool on) {
-    if (g_werehog.exchange(on) != on) std::cout << "[Input] " << (on ? "Werehog" : "Sonic") << " controls\n";
+void set_werehog(bool on, const std::string& why) {
+    if (g_werehog.exchange(on) != on) std::cout << "[Input] " << (on ? "Werehog" : "Sonic") << " controls (" << why << ")\n";
+}
+
+bool werehog_dash_held() {
+    if (!g_ready || input_captured()) return false;
+    if (g_pad) {
+        const bool rt = sdl.GameControllerGetAxis(g_pad, 5) > 8000;
+        const bool lt = sdl.GameControllerGetAxis(g_pad, 4) > 8000;
+        // LT + RT together triggers Unleashed Mode (ZL + ZR), not dash
+        if (rt && !lt) return true;
+    }
+    return g_werehog && sdl.GetKeyboardState(nullptr)[225] != 0;  // LShift
 }
 
 // Gamepad left stick as a Nunchuk stick. It stays inside the unit circle (the Werehog blends its
@@ -998,8 +1987,7 @@ uint32_t wpad_buttons() {
         buttons |= 0x0800;  // left click -> A
     g_pad_shake = g_pad_nunchuk_shake = false;
     g_pad_stick_x = 0.0f;
-    g_pad_stick_set = false;
-    if (g_pad) {
+    if (g_pad && !classic_mode()) {  // in Classic mode the gamepad is read by wpad_classic()
         // Sonic Unleashed HD (Xbox 360) layout translated to the Wii Remote + Nunchuk controls:
         //   A jump, A again in the air homing attack (Wii: shake), LT boost (Wii: shake on the ground),
         //   B slide / drift / stomp (Wii: Z), LB/RB quick step (Wii: B + Nunchuk stick left/right),
@@ -1052,52 +2040,198 @@ uint32_t wpad_buttons() {
             g_pad_stick_x = step_dir;
         }
 
-        // Werehog dash: the Wii wants the stick tapped twice in one direction, so RT plays
-        // neutral / push / neutral (50 ms each) and then holds the stick fully in that direction.
-        static bool rt_prev = false;
-        static clk::time_point dash_start{};
-        static float dash_x = 0.0f, dash_y = 1.0f;
-        if (g_werehog && rt) {
-            float sx, sy;
-            pad_stick(sx, sy);
-            if (const float len = std::sqrt(sx * sx + sy * sy); len > 0.3f) {
-                dash_x = sx / len;
-                dash_y = sy / len;
-            } else if (!rt_prev) {
-                dash_x = 0.0f;  // stick centered: dash forward
-                dash_y = 1.0f;
-            }
-            if (!rt_prev) dash_start = now;
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - dash_start).count();
-            const bool push = ms >= 150 || (ms >= 50 && ms < 100);
-            g_pad_stick_set = true;
-            g_pad_stick_ox = push ? dash_x : 0.0f;
-            g_pad_stick_oy = push ? dash_y : 0.0f;
-        }
-        rt_prev = rt;
-
         g_pad_shake = now < homing_until || sdl.GameControllerGetAxis(g_pad, 4) > 16000 || btn(2);  // homing, LT, X
         g_pad_nunchuk_shake = btn(3);                                                            // Y
+        // X + Y held: Wii Remote and Nunchuk shaken in turn (Werehog climbing a pole hand over hand)
+        static clk::time_point climb_start{};
+        static bool climb_prev = false;
+        const bool climb = btn(2) && btn(3);
+        if (climb && !climb_prev) climb_start = now;
+        climb_prev = climb;
+        if (climb) {
+            const bool remote = std::chrono::duration_cast<std::chrono::milliseconds>(now - climb_start).count() / 200 % 2 == 0;
+            g_pad_shake = remote;
+            g_pad_nunchuk_shake = !remote;
+        }
     }
     return buttons;
 }
 
+bool classic_mode() {
+    static const bool nunchuk = std::getenv("SWA_NUNCHUK") != nullptr;
+    return g_ready && !nunchuk;  // Classic Controller for both gamepad and keyboard+mouse
+}
+
+ClassicState wpad_classic() {
+    ClassicState c;
+    if (!g_ready) return c;
+    if (g_pad) {
+        const auto btn = [](int b) { return sdl.GameControllerGetButton(g_pad, b) != 0; };
+        const auto axis = [](int a) { return sdl.GameControllerGetAxis(g_pad, a) / 32767.0f; };
+        struct Map {
+            int button;
+            uint32_t bit;
+        };
+        static const Map kClassic[] = {
+            {0, 0x0010},   // A / Cross    -> a
+            {1, 0x0040},   // B / Circle   -> b
+            {2, 0x0008},   // X / Square   -> x
+            {3, 0x0020},   // Y / Triangle -> y
+            {4, 0x1000},   // View / Create / Share -> -
+            {5, 0x0800},   // Guide / PS   -> Home
+            {6, 0x0400},   // Start / Options -> +
+            {7, 0x1000},   // L3           -> -
+            {8, 0x0010},   // R3           -> a (confirm / click Wii cursor)
+            {9, 0x2000},   // LB / L1      -> L
+            {10, 0x0200},  // RB / R1      -> R
+            {11, 0x0001}, {12, 0x4000}, {13, 0x0002}, {14, 0x8000},  // D-pad up, down, left, right
+            {20, 0x1000},  // PS Touchpad  -> -
+        };
+        for (const Map& m : kClassic)
+            if (btn(m.button)) c.hold |= m.bit;
+        c.lt = std::clamp(axis(4), 0.0f, 1.0f);
+        c.rt = std::clamp(axis(5), 0.0f, 1.0f);
+        if (c.lt > 0.25f) c.hold |= 0x0080;  // LT -> ZL
+        pad_stick(c.lx, c.ly);
+        // Werehog: RT alone dashes (handled natively in sdk_hle without hijacking the stick);
+        // LT + RT still sends ZL + ZR for Unleashed Mode.
+        if (g_werehog && c.rt > 0.25f && c.lt <= 0.25f) c.rt = 0.0f;
+        else if (c.rt > 0.25f) c.hold |= 0x0004;
+        const float ax = axis(2), ay = -axis(3);
+        if (const float len = std::sqrt(ax * ax + ay * ay); len > 0.15f) {
+            const float mag = std::min(1.0f, (len - 0.15f) / 0.85f);
+            c.rx = ax / len * mag;
+            c.ry = ay / len * mag;
+        }
+    }
+
+    // Keyboard + mouse controls (always active alongside or without a gamepad)
+    if (const uint8_t* k = sdl.GetKeyboardState(nullptr)) {
+        float kx = 0.0f, ky = 0.0f;
+        if (k[4]) kx -= 1.0f;   // A / Q (AZERTY)
+        if (k[7]) kx += 1.0f;   // D
+        if (k[26]) ky += 1.0f;  // W / Z (AZERTY)
+        if (k[22]) ky -= 1.0f;  // S
+        if (kx != 0.0f && ky != 0.0f) {
+            kx *= 0.70710678f;
+            ky *= 0.70710678f;
+        }
+        if (c.lx == 0.0f && c.ly == 0.0f) {
+            c.lx = kx;
+            c.ly = ky;
+        }
+        float krx = 0.0f, kry = 0.0f;
+        if (k[13]) krx -= 1.0f;  // J
+        if (k[15]) krx += 1.0f;  // L
+        if (k[12]) kry += 1.0f;  // I
+        if (k[14]) kry -= 1.0f;  // K
+        if (krx != 0.0f && kry != 0.0f) {
+            krx *= 0.70710678f;
+            kry *= 0.70710678f;
+        }
+        if (c.rx == 0.0f && c.ry == 0.0f) {
+            c.rx = krx;
+            c.ry = kry;
+        }
+        if (k[82]) c.hold |= 0x0001;  // Up
+        if (k[81]) c.hold |= 0x4000;  // Down
+        if (k[80]) c.hold |= 0x0002;  // Left
+        if (k[79]) c.hold |= 0x8000;  // Right
+        if (k[44]) c.hold |= 0x0010;  // Space -> a (Jump / Confirm)
+        if (k[224] || k[6]) c.hold |= 0x0040;  // LCtrl / C -> b (Slide / Stomp / Back)
+        if (k[21]) c.hold |= 0x0008;  // R -> x (Boost / Werehog Right Punch)
+        if (k[9]) c.hold |= 0x0020;   // F -> y (Werehog Left Punch)
+        if (k[225] && !g_werehog) c.hold |= 0x0008;  // LShift (Day) -> x (Boost)
+        if (k[20]) c.hold |= 0x2000;  // Q / A (AZERTY) -> L (Quick-step Left / Guard)
+        if (k[8]) c.hold |= 0x0200;   // E -> R (Quick-step Right / Grab)
+        if (k[25]) {                  // V -> ZL + ZR (Unleashed Mode / Drift)
+            c.hold |= 0x0080 | 0x0004;
+            c.lt = c.rt = 1.0f;
+        }
+        if (k[40] || k[41]) c.hold |= 0x0400;  // Enter / Escape -> + (Pause)
+        if (k[42]) c.hold |= 0x1000;           // Backspace -> - (Select / Map)
+        if (k[11]) c.hold |= 0x0800;           // H -> Home
+    }
+    if (sdl.GetMouseState && sdl.GetMouseFocus && sdl.GetMouseFocus() == g_window) {
+        const uint32_t mb = sdl.GetMouseState(nullptr, nullptr);
+        if (mb & 1u) c.hold |= 0x0010;  // Left click  -> a (Click cursor / Jump / Confirm)
+        if (mb & 4u) c.hold |= 0x0040;  // Right click -> b (Back / Slide / Stomp)
+        if (mb & 2u) c.hold |= 0x0008;  // Middle click -> x (Boost / Right Punch)
+    }
+    return c;
+}
+
 bool wpad_pointer(float& x, float& y) {
     x = y = 0.0f;
-    if (!g_ready || !sdl.GetMouseState || !sdl.GetWindowSize) return false;
-    if (!sdl.GetMouseFocus || sdl.GetMouseFocus() != g_window) return false;  // pointer stays centered
-    int mx = 0, my = 0, ww = 0, wh = 0;
-    sdl.GetMouseState(&mx, &my);
-    sdl.GetWindowSize(g_window, &ww, &wh);
-    if (ww <= 0 || wh <= 0) return false;
-    // Same 4:3 letterbox as the presented image; KPAD pointer space is [-1,1] (x right, y down)
-    float vw = float(ww), vh = vw * 3.0f / 4.0f;
-    if (vh > wh) {
-        vh = float(wh);
-        vw = vh * 4.0f / 3.0f;
+    if (!g_ready) return false;
+    using clk = std::chrono::steady_clock;
+    static float cur_x = 0.0f, cur_y = 0.0f;
+    static bool cur_active = false;
+    static int last_mx = -1, last_my = -1;
+    static clk::time_point last_time = clk::now(), last_move = {};
+
+    const clk::time_point now = clk::now();
+    const float dt = std::clamp(std::chrono::duration<float>(now - last_time).count(), 0.0f, 0.05f);
+    last_time = now;
+
+    bool moved = false;
+    bool mouse_held = false;
+    if (sdl.GetMouseState && sdl.GetWindowSize && sdl.GetMouseFocus && sdl.GetMouseFocus() == g_window) {
+        int mx = 0, my = 0, ww = 0, wh = 0;
+        const uint32_t mb = sdl.GetMouseState(&mx, &my);
+        mouse_held = (mb & 7u) != 0u;
+        if (mx != last_mx || my != last_my || mouse_held) {
+            sdl.GetWindowSize(g_window, &ww, &wh);
+            if (ww > 0 && wh > 0) {
+                float vw = float(ww), vh = vw * 3.0f / 4.0f;
+                if (vh > wh) {
+                    vh = float(wh);
+                    vw = vh * 4.0f / 3.0f;
+                }
+                cur_x = std::clamp((mx - (ww - vw) / 2.0f) / vw * 2.0f - 1.0f, -1.0f, 1.0f);
+                cur_y = std::clamp((my - (wh - vh) / 2.0f) / vh * 2.0f - 1.0f, -1.0f, 1.0f);
+                cur_active = true;
+                moved = true;
+                last_move = now;
+            }
+            last_mx = mx;
+            last_my = my;
+        }
     }
-    x = std::clamp((mx - (ww - vw) / 2.0f) / vw * 2.0f - 1.0f, -1.0f, 1.0f);
-    y = std::clamp((my - (wh - vh) / 2.0f) / vh * 2.0f - 1.0f, -1.0f, 1.0f);
+
+    if (g_pad) {
+        const float ax = sdl.GameControllerGetAxis(g_pad, 2) / 32767.0f;
+        const float ay = sdl.GameControllerGetAxis(g_pad, 3) / 32767.0f;  // SDL +y is down, matching KPAD pointer
+        const float len = std::sqrt(ax * ax + ay * ay);
+        constexpr float kDead = 0.15f;
+        if (len > kDead) {
+            const float mag = std::min(1.0f, (len - kDead) / (1.0f - kDead));
+            const float speed = 1.6f * dt;
+            cur_x = std::clamp(cur_x + (ax / len) * mag * speed, -1.0f, 1.0f);
+            cur_y = std::clamp(cur_y + (ay / len) * mag * speed, -1.0f, 1.0f);
+            cur_active = true;
+            moved = true;
+            last_move = now;
+        }
+    }
+
+    if (!moved) {
+        bool dpad = false;
+        if (g_pad) {
+            for (int b : {11, 12, 13, 14})
+                if (sdl.GameControllerGetButton(g_pad, b) != 0) dpad = true;
+        }
+        if (const uint8_t* k = sdl.GetKeyboardState(nullptr)) {
+            if (k[79] || k[80] || k[81] || k[82]) dpad = true;
+        }
+        if (dpad || (!mouse_held && now - last_move > std::chrono::seconds(5))) {
+            cur_active = false;
+        }
+    }
+
+    if (!cur_active) return false;
+    x = cur_x;
+    y = cur_y;
     return true;
 }
 
@@ -1141,11 +2275,42 @@ void wpad_stick(float& x, float& y) {
             y = py;
         }
         if (g_pad_stick_x != 0.0f) x = g_pad_stick_x;
-        if (g_pad_stick_set) {
-            x = g_pad_stick_ox;
-            y = g_pad_stick_oy;
-        }
     }
 }
 
 }  // namespace swa::gxgl
+
+namespace swa::glapi {
+
+Gl gl;
+
+GLuint build_program(const char* what, const char* vs_src, const char* fs_src) {
+    const auto stage = [&](GLenum type, const char* src) {
+        const GLuint sh = gl.CreateShader(type);
+        gl.ShaderSource(sh, 1, &src, nullptr);
+        gl.CompileShader(sh);
+        GLint ok = 0;
+        gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[4096];
+            gl.GetShaderInfoLog(sh, sizeof(log), nullptr, log);
+            std::cerr << "[GL] " << what << " shader compile error:\n" << log << "\n";
+        }
+        return sh;
+    };
+    const GLuint p = gl.CreateProgram();
+    gl.AttachShader(p, stage(GL_VERTEX_SHADER, vs_src));
+    gl.AttachShader(p, stage(GL_FRAGMENT_SHADER, fs_src));
+    gl.LinkProgram(p);
+    GLint linked = 0;
+    gl.GetProgramiv(p, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[4096];
+        gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
+        std::cerr << "[GL] " << what << " program link error:\n" << log << "\n";
+        return 0;
+    }
+    return p;
+}
+
+}  // namespace swa::glapi

@@ -23,3 +23,8 @@ swa_profile.txt
 trace_request
 dump_request
 *.log
+swa_graphics.cfg
+textures/*
+!textures/xbox/
+!textures/ps/
+gemini.md
