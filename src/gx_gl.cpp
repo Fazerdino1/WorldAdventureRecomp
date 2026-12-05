@@ -723,6 +723,10 @@ void release_context() {
     }
 }
 
+void acquire_context() {
+    if (g_ready) make_current();
+}
+
 bool same_tex(const TexBinding& a, const TexBinding& b) {
     return a.used == b.used && (!a.used || (a.mode0 == b.mode0 && a.image0 == b.image0 && a.image3 == b.image3 && a.tlut == b.tlut));
 }
@@ -921,6 +925,10 @@ bool pump_events() {
     return !g_quit;
 }
 
+// Derived from the gamepad by wpad_buttons() (called first by every KPADRead)
+bool g_pad_shake = false, g_pad_nunchuk_shake = false;
+float g_pad_stick_x = 0.0f;  // quick step override of the Nunchuk stick (0 = none)
+
 uint32_t wpad_buttons() {
     if (!g_ready) return 0;
     const uint8_t* k = sdl.GetKeyboardState(nullptr);
@@ -952,23 +960,57 @@ uint32_t wpad_buttons() {
     if (sdl.GetMouseState && sdl.GetMouseFocus && sdl.GetMouseFocus() == g_window &&
         (sdl.GetMouseState(nullptr, nullptr) & 1u))
         buttons |= 0x0800;  // left click -> A
+    g_pad_shake = g_pad_nunchuk_shake = false;
+    g_pad_stick_x = 0.0f;
     if (g_pad) {
-        // SDL_GameControllerButton -> WPAD bits (positional: south = A, east/west = B)
+        // Sonic Unleashed HD (Xbox 360) layout translated to the Wii Remote + Nunchuk controls:
+        //   A jump, A again in the air homing attack (Wii: shake), LT boost (Wii: shake on the ground),
+        //   B slide / drift / stomp (Wii: Z), LB/RB quick step (Wii: B + Nunchuk stick left/right),
+        //   X / Y Werehog punches (Wii: shake Wii Remote / Nunchuk), RT Wii B (Werehog grab).
+        using clk = std::chrono::steady_clock;
+        const clk::time_point now = clk::now();
+        const auto btn = [](int b) { return sdl.GameControllerGetButton(g_pad, b) != 0; };
         static const Map kPad[] = {
-            {0, 0x0800},   // A (south)      -> A (jump)
-            {1, 0x0400},   // B (east)       -> B
-            {2, 0x0800},   // X (west)       -> A (homing attack in the air)
-            {3, 0x0200},   // Y (north)      -> 1
-            {5, 0x8000},   // Guide          -> Home
-            {6, 0x0010},   // Start          -> +
-            {9, 0x2000},   // LB             -> Nunchuk Z
-            {10, 0x4000},  // RB             -> Nunchuk C
+            {0, 0x0800},   // A (south)  -> A (jump)
+            {1, 0x2000},   // B (east)   -> Nunchuk Z (slide, drift, stomp)
+            {5, 0x8000},   // Guide      -> Home
+            {6, 0x0010},   // Start      -> +
+            {7, 0x0200},   // L3         -> 1
+            {8, 0x4000},   // R3         -> Nunchuk C
             {11, 0x0008}, {12, 0x0004}, {13, 0x0001}, {14, 0x0002},  // D-pad
         };
         for (const Map& m : kPad)
-            if (sdl.GameControllerGetButton(g_pad, m.scancode)) buttons |= m.bit;
-        if (sdl.GameControllerGetAxis(g_pad, 4) > 16000) buttons |= 0x2000;  // LT -> Z
+            if (btn(m.scancode)) buttons |= m.bit;
         if (sdl.GameControllerGetAxis(g_pad, 5) > 16000) buttons |= 0x0400;  // RT -> B
+
+        // Homing attack: a second A press within a jump's duration is made a short Wii Remote shake
+        static bool a_prev = false;
+        static clk::time_point last_a{}, homing_until{};
+        const bool a = btn(0);
+        if (a && !a_prev) {
+            if (now - last_a < std::chrono::milliseconds(1100)) homing_until = now + std::chrono::milliseconds(120);
+            last_a = now;
+        }
+        a_prev = a;
+
+        // Quick step: B with the Nunchuk stick flicked to that side for a moment
+        static bool lb_prev = false, rb_prev = false;
+        static clk::time_point step_until{};
+        static float step_dir = 0.0f;
+        const bool lb = btn(9), rb = btn(10);
+        if ((lb && !lb_prev) || (rb && !rb_prev)) {
+            step_dir = (lb && !lb_prev) ? -1.0f : 1.0f;
+            step_until = now + std::chrono::milliseconds(150);
+        }
+        lb_prev = lb;
+        rb_prev = rb;
+        if (now < step_until) {
+            buttons |= 0x0400;
+            g_pad_stick_x = step_dir;
+        }
+
+        g_pad_shake = now < homing_until || sdl.GameControllerGetAxis(g_pad, 4) > 16000 || btn(2);  // homing, LT, X
+        g_pad_nunchuk_shake = btn(3);                                                            // Y
     }
     return buttons;
 }
@@ -1004,9 +1046,12 @@ int turbo_speed() {
 
 bool wpad_shake() {
     if (!g_ready) return false;
-    // R3 = shake (the right stick itself is left free: flicking it by reflex triggered unwanted actions)
-    if (g_pad && sdl.GameControllerGetButton(g_pad, 8)) return true;
-    return sdl.GetKeyboardState(nullptr)[16] != 0;  // M
+    return g_pad_shake || sdl.GetKeyboardState(nullptr)[16] != 0;  // pad combos, M
+}
+
+bool wpad_nunchuk_shake() {
+    if (!g_ready) return false;
+    return g_pad_nunchuk_shake || sdl.GetKeyboardState(nullptr)[17] != 0;  // pad Y, N
 }
 
 void wpad_stick(float& x, float& y) {
@@ -1017,12 +1062,22 @@ void wpad_stick(float& x, float& y) {
     if (k[79] || k[7]) x += 1.0f;   // Right / D
     if (k[82] || k[26]) y += 1.0f;  // Up / W
     if (k[81] || k[22]) y -= 1.0f;  // Down / S
+    if (x != 0.0f && y != 0.0f) {
+        x *= 0.70710678f;
+        y *= 0.70710678f;
+    }
     if (g_pad) {
+        // A Nunchuk stick stays inside the unit circle (the Werehog blends its animations by stick
+        // magnitude): radial dead zone, rescaled so the output still starts at 0, clamped to length 1.
         const float ax = sdl.GameControllerGetAxis(g_pad, 0) / 32767.0f, ay = -sdl.GameControllerGetAxis(g_pad, 1) / 32767.0f;
-        if (std::fabs(ax) > 0.15f || std::fabs(ay) > 0.15f) {
-            x = std::clamp(ax, -1.0f, 1.0f);
-            y = std::clamp(ay, -1.0f, 1.0f);
+        const float len = std::sqrt(ax * ax + ay * ay);
+        constexpr float kDead = 0.15f;
+        if (len > kDead) {
+            const float mag = std::min(1.0f, (len - kDead) / (1.0f - kDead));
+            x = ax / len * mag;
+            y = ay / len * mag;
         }
+        if (g_pad_stick_x != 0.0f) x = g_pad_stick_x;
     }
 }
 

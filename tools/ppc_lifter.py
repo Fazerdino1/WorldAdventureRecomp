@@ -704,8 +704,12 @@ def _lift_instruction_impl(pc: int, insn: int, labels: set[int], func_start: int
             return f"ctx.msr = ctx.r[{rd}];", extra_callees
         if xop == 19:  # mfcr
             return f"ctx.r[{rd}] = ctx.get_cr();", extra_callees
-        if xop == 144:  # mtcrf
-            return f"ctx.set_cr(ctx.r[{rd}]);", extra_callees
+        if xop == 144:  # mtcrf: only the CR fields selected by CRM are written
+            crm = (insn >> 12) & 0xFF
+            if crm == 0xFF:
+                return f"ctx.set_cr(ctx.r[{rd}]);", extra_callees
+            fields = " ".join(f"ctx.cr[{i}] = uint8_t((ctx.r[{rd}] >> {28 - i * 4}) & 0xFu);" for i in range(8) if (crm >> (7 - i)) & 1)
+            return fields, extra_callees
         if xop in (54, 86, 470, 598, 982, 1014):  # dcbst, dcbf, dcbi, sync, icbi, dcbz
             if xop == 1014:
                 return f"mem.zero_bytes(({ra_or_zero()} + ctx.r[{rb}]) & ~31u, 32u); /* dcbz */", extra_callees

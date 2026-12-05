@@ -9,8 +9,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <set>
 #include <string>
 #include <vector>
@@ -22,9 +25,18 @@ namespace {
 constexpr uint32_t kPipeAddr = 0xCC008000u;
 constexpr uint32_t kIrqPeToken = 18u, kIrqPeFinish = 19u;
 
-std::vector<uint8_t> g_fifo;
+std::vector<uint8_t> g_fifo;  // GP side: owned by the GX thread (or the guest in SWA_GX_SYNC mode)
 size_t g_read = 0;
 bool g_processing = false;
+
+// The GP runs on its own host thread, like the real GPU: the guest appends gather-pipe bytes to
+// g_stage and hands them over at scheduler sync points; the GX thread decodes and renders them.
+std::vector<uint8_t> g_stage;  // CPU side: only the baton holder touches it
+std::vector<uint8_t> g_queue;  // handed over, guarded by g_queue_mutex
+std::mutex g_queue_mutex;
+std::condition_variable g_queue_cv;
+bool g_threaded = false;
+constexpr size_t kStageKick = 64u << 10, kQueueMax = 4u << 20;  // the CPU stalls past kQueueMax, as on a full FIFO
 
 uint32_t g_cp[256];
 uint32_t g_bp[256];
@@ -127,7 +139,9 @@ void efb_copy(WiiMemory& mem, uint32_t cmd) {
         ++g_frames;
         if (!gxgl::pump_events()) {
             std::cout << "[GX] window closed\n";
-            std::exit(0);
+            // guest threads are still running: skip static destructors (std::exit aborts on them)
+            std::fflush(nullptr);
+            std::_Exit(0);
         }
     }
 }
@@ -306,8 +320,11 @@ const uint8_t* attr_ptr(WiiMemory& mem, int attr, const uint8_t*& p, uint32_t mo
 
 RawVertex decode_vertex(WiiMemory& mem, int vat, const uint8_t*& p) {
     RawVertex v{};
-    v.pn_mtx = g_cp[0x30] & 63;
-    for (int i = 0; i < 8; ++i) v.tex_mtx[i] = i < 4 ? (g_cp[0x30] >> (6 + i * 6)) & 63 : (g_cp[0x40] >> ((i - 4) * 6)) & 63;
+    // Default matrices come from the XF matrix index registers (0x1018/0x1019), like the transform unit
+    // does: the SDK also mirrors them into CP 0x30/0x40, but display lists may load only the XF copy.
+    const uint32_t mi_a = g_xf[0x1018], mi_b = g_xf[0x1019];
+    v.pn_mtx = mi_a & 63;
+    for (int i = 0; i < 8; ++i) v.tex_mtx[i] = i < 4 ? (mi_a >> (6 + i * 6)) & 63 : (mi_b >> ((i - 4) * 6)) & 63;
     if (attr_mode(kPnMtx)) v.pn_mtx = *p++ & 63;
     for (int i = 0; i < 8; ++i)
         if (attr_mode(kTexMtx0 + i)) v.tex_mtx[i] = *p++ & 63;
@@ -572,28 +589,34 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
             std::printf("\n");
         }
     }
-    std::vector<gxgl::Vertex> in;
-    in.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) in.push_back(transform(decode_vertex(mem, vat, p)));
-    std::vector<gxgl::Vertex> tris;
+    // reused across draws: no allocation per primitive
+    static std::vector<gxgl::Vertex> in, tris;
+    in.resize(count);
+    for (uint32_t i = 0; i < count; ++i) in[i] = transform(decode_vertex(mem, vat, p));
+    tris.clear();
+    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) {
+        tris.push_back(in[a]);
+        tris.push_back(in[b]);
+        tris.push_back(in[c]);
+    };
     switch (prim) {
         case 0x80: case 0x88:  // quads
             for (uint32_t i = 0; i + 3 < count; i += 4) {
-                tris.insert(tris.end(), {in[i], in[i + 1], in[i + 2], in[i], in[i + 2], in[i + 3]});
+                tri(i, i + 1, i + 2);
+                tri(i, i + 2, i + 3);
             }
             break;
         case 0x90:
-            tris = in;
-            tris.resize(count - count % 3);
+            tris.assign(in.begin(), in.begin() + (count - count % 3));
             break;
         case 0x98:  // strip
             for (uint32_t i = 2; i < count; ++i) {
-                if (i & 1) tris.insert(tris.end(), {in[i - 1], in[i - 2], in[i]});
-                else tris.insert(tris.end(), {in[i - 2], in[i - 1], in[i]});
+                if (i & 1) tri(i - 1, i - 2, i);
+                else tri(i - 2, i - 1, i);
             }
             break;
         case 0xA0:  // fan
-            for (uint32_t i = 2; i < count; ++i) tris.insert(tris.end(), {in[0], in[i - 1], in[i]});
+            for (uint32_t i = 2; i < count; ++i) tri(0, i - 1, i);
             break;
         default:  // lines / points are not rendered yet
             log_once(prim, "primitive not rendered");
@@ -637,7 +660,8 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
     }
     static const bool trace_multi = std::getenv("SWA_TRACE_TEV_CONFIGS") != nullptr;
     static std::set<std::string> seen_cfg;
-    std::string cfg_key;
+    static std::string cfg_key;
+    cfg_key.clear();
     if (trace_multi) {
         const gxgl::DrawState st = draw_state();
         for (int k = 0; k < st.num_stages; ++k) cfg_key += std::to_string(st.stages[k][0]) + "/" + std::to_string(st.stages[k][1]) + "/" + std::to_string(st.stages[k][2]) + ";";
@@ -748,6 +772,8 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
 constexpr uint32_t kPiFifoBase = 0xCC00300Cu, kPiFifoEnd = 0xCC003010u, kPiFifoWptr = 0xCC003014u;
 constexpr uint32_t kCpFifoBaseLo = 0xCC000020u, kCpFifoBaseHi = 0xCC000022u;
 
+void kick(WiiMemory& mem);
+
 void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
     // SWA_PIPE_WATCH=0xVALUE: guest back chain of the code writing that word to the FIFO
     static const uint32_t pipe_watch = [] { const char* e = std::getenv("SWA_PIPE_WATCH"); return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u; }();
@@ -765,19 +791,33 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
         }
         std::printf("\n");
     }
-    const uint32_t base = mem.read32(kPiFifoBase) & 0x03FFFFE0u;
-    const uint32_t end = mem.read32(kPiFifoEnd) & 0x03FFFFE0u;
-    const uint32_t wraw = mem.read32(kPiFifoWptr);
+    // PI and CP registers are read straight from the MMIO block (this runs for every gather-pipe write)
+    static WiiMemory* regs_mem = nullptr;
+    static uint8_t *pi = nullptr, *cp = nullptr;
+    if (regs_mem != &mem) {
+        regs_mem = &mem;
+        pi = mem.translate(kPiFifoBase, 12);
+        cp = mem.translate(kCpFifoBaseLo, 4);
+    }
+    const uint32_t base = be32(pi) & 0x03FFFFE0u;
+    const uint32_t end = be32(pi + 4) & 0x03FFFFE0u;
+    const uint32_t wraw = be32(pi + 8);
     uint32_t wptr = wraw & 0x03FFFFFFu;
     if (base != 0u && end > base) {
-        for (uint32_t k = 0; k < size; ++k) {
-            if (uint8_t* d = mem.translate(to_virtual(wptr), 1)) *d = uint8_t(value >> ((size - 1 - k) * 8));
-            if (++wptr >= end) wptr = base;
+        if (wptr + size < end) {
+            if (uint8_t* d = mem.translate(to_virtual(wptr), size))
+                for (uint32_t k = 0; k < size; ++k) d[k] = uint8_t(value >> ((size - 1 - k) * 8));
+            wptr += size;
+        } else {
+            for (uint32_t k = 0; k < size; ++k) {
+                if (uint8_t* d = mem.translate(to_virtual(wptr), 1)) *d = uint8_t(value >> ((size - 1 - k) * 8));
+                if (++wptr >= end) wptr = base;
+            }
         }
-        uint8_t* reg = mem.translate(kPiFifoWptr, 4);
+        uint8_t* reg = pi + 8;
         const uint32_t nv = (wraw & ~0x03FFFFFFu) | wptr;
         reg[0] = uint8_t(nv >> 24); reg[1] = uint8_t(nv >> 16); reg[2] = uint8_t(nv >> 8); reg[3] = uint8_t(nv);
-        const uint32_t gp_base = ((uint32_t(mem.read16(kCpFifoBaseHi)) << 16) | mem.read16(kCpFifoBaseLo)) & 0x03FFFFE0u;
+        const uint32_t gp_base = ((uint32_t(be16(cp + 2)) << 16) | be16(cp)) & 0x03FFFFE0u;
         static const bool trace_fifo = std::getenv("SWA_TRACE_FIFO") != nullptr;
         if (trace_fifo) {
             static uint32_t seg_base = ~0u, seg_gp = ~0u, seg_bytes = 0, seg_start = 0, logged = 0;
@@ -795,8 +835,10 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
         }
         if (gp_base != 0u && gp_base != base) return;  // building a display list: not for the GPU
     }
-    for (uint32_t k = 0; k < size; ++k) g_fifo.push_back(uint8_t(value >> ((size - 1 - k) * 8)));
-    if (g_fifo.size() - g_read >= (1u << 20)) process(mem);
+    const size_t at = g_stage.size();
+    g_stage.resize(at + size);
+    for (uint32_t k = 0; k < size; ++k) g_stage[at + k] = uint8_t(value >> ((size - 1 - k) * 8));
+    if (g_stage.size() >= kStageKick) kick(mem);
 }
 
 }  // namespace
@@ -831,18 +873,65 @@ void process(WiiMemory& mem) {
     g_processing = false;
 }
 
+namespace {
+
+void decode_pending(WiiMemory& mem, std::vector<uint8_t>& bytes) {
+    g_fifo.insert(g_fifo.end(), bytes.begin(), bytes.end());
+    bytes.clear();
+    process(mem);
+}
+
+// Hands the staged gather-pipe bytes to the GP (scheduler sync hook)
+void kick(WiiMemory& mem) {
+    if (g_stage.empty()) return;
+    if (!g_threaded) return decode_pending(mem, g_stage);
+    {
+        std::unique_lock lk(g_queue_mutex);
+        g_queue_cv.wait(lk, [] { return g_queue.size() < kQueueMax; });
+        g_queue.insert(g_queue.end(), g_stage.begin(), g_stage.end());
+    }
+    g_stage.clear();
+    g_queue_cv.notify_all();
+}
+
+[[noreturn]] void gx_thread_main(WiiMemory* mem) {
+    gxgl::acquire_context();
+    std::vector<uint8_t> bytes;
+    bytes.reserve(kQueueMax * 2);
+    for (;;) {
+        {
+            std::unique_lock lk(g_queue_mutex);
+            g_queue_cv.wait(lk, [] { return !g_queue.empty(); });
+            bytes.swap(g_queue);
+        }
+        g_queue_cv.notify_all();  // room for the CPU again
+        decode_pending(*mem, bytes);
+    }
+}
+
+}  // namespace
+
 bool live_trace_active() { return g_frames == g_trace_live_frame; }
 unsigned long long frame_count() { return g_frames; }
 
 void init(WiiMemory& mem) {
+    g_fifo.reserve(1u << 23);
     g_bp[0x41] = 0x18;  // color/alpha update
     g_bp[0x40] = 0x17;
     gxgl::init();
     WiiMemory::pipe_hook = &pipe_write;
-    sched_set_sync_hook(&process);
-    sched_set_switch_hook(&gxgl::release_context);
+    g_stage.reserve(kStageKick * 2);
+    sched_set_sync_hook(&kick);
+    // SWA_GX_SYNC=1: decode on the guest threads at sync points (the old, single-threaded path)
+    g_threaded = std::getenv("SWA_GX_SYNC") == nullptr;
+    if (g_threaded) {
+        gxgl::release_context();  // the GL context now belongs to the GX thread
+        g_queue.reserve(kQueueMax * 2);
+        std::thread(gx_thread_main, &mem).detach();
+    } else {
+        sched_set_switch_hook(&gxgl::release_context);
+    }
     sched_set_speed_provider(&gxgl::turbo_speed);
-    (void)mem;
 }
 
 }  // namespace swa::gx

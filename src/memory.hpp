@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -119,33 +120,95 @@ public:
         throw std::out_of_range(buf);
     }
 
-    uint8_t read8(uint32_t vaddr) const {
+    // Hot paths: MEM1 / MEM2 hit with one comparison each and inline; everything else (uncached mirrors,
+    // MMIO, GX gather pipe, out of bounds) goes through the out-of-line *_slow functions.
+#define SWA_HOT [[gnu::always_inline]] inline
+    SWA_HOT uint8_t read8(uint32_t vaddr) const {
+        if (const uint32_t o = vaddr - MEM1_BASE; o < MEM1_SIZE) return m1_[o];
+        if (const uint32_t o = vaddr - MEM2_BASE; o < MEM2_SIZE) return m2_[o];
+        return read8_slow(vaddr);
+    }
+
+    SWA_HOT uint16_t read16(uint32_t vaddr) const {
+        uint16_t v;
+        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 2) std::memcpy(&v, m1_ + o, 2);
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 2) std::memcpy(&v, m2_ + o2, 2);
+        else return read16_slow(vaddr);
+        return __builtin_bswap16(v);
+    }
+
+    SWA_HOT uint32_t read32(uint32_t vaddr) const {
+        uint32_t v;
+        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 4) std::memcpy(&v, m1_ + o, 4);
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 4) std::memcpy(&v, m2_ + o2, 4);
+        else return read32_slow(vaddr);
+        return __builtin_bswap32(v);
+    }
+
+    SWA_HOT void write8(uint32_t vaddr, uint8_t val) {
+        if (const uint32_t o = vaddr - MEM1_BASE; o < MEM1_SIZE) m1_[o] = val;
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 < MEM2_SIZE) m2_[o2] = val;
+        else write8_slow(vaddr, val);
+    }
+
+    SWA_HOT void write16(uint32_t vaddr, uint16_t val) {
+        const uint16_t v = __builtin_bswap16(val);
+        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 2) std::memcpy(m1_ + o, &v, 2);
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 2) std::memcpy(m2_ + o2, &v, 2);
+        else write16_slow(vaddr, val);
+    }
+
+    SWA_HOT void write32(uint32_t vaddr, uint32_t val) {
+        const uint32_t v = __builtin_bswap32(val);
+        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 4) std::memcpy(m1_ + o, &v, 4);
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 4) std::memcpy(m2_ + o2, &v, 4);
+        else write32_slow(vaddr, val);
+    }
+
+    SWA_HOT uint64_t read64(uint32_t vaddr) const {
+        uint64_t v;
+        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 8) std::memcpy(&v, m1_ + o, 8);
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 8) std::memcpy(&v, m2_ + o2, 8);
+        else return (uint64_t(read32_slow(vaddr)) << 32) | uint64_t(read32(vaddr + 4));
+        return __builtin_bswap64(v);
+    }
+
+    SWA_HOT void write64(uint32_t vaddr, uint64_t val) {
+        const uint64_t v = __builtin_bswap64(val);
+        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 8) std::memcpy(m1_ + o, &v, 8);
+        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 8) std::memcpy(m2_ + o2, &v, 8);
+        else {
+            write32_slow(vaddr, uint32_t(val >> 32));
+            write32(vaddr + 4, uint32_t(val & 0xFFFFFFFFu));
+        }
+    }
+
+    [[gnu::noinline]] uint8_t read8_slow(uint32_t vaddr) const {
         const uint8_t* p = translate(vaddr, 1);
         if (!p) throw_oob("read8", vaddr);
         return p[0];
     }
 
-    uint16_t read16(uint32_t vaddr) const {
+    [[gnu::noinline]] uint16_t read16_slow(uint32_t vaddr) const {
         const uint8_t* p = translate(vaddr, 2);
         if (!p) throw_oob("read16", vaddr);
         return (uint16_t(p[0]) << 8) | uint16_t(p[1]);
     }
 
-    uint32_t read32(uint32_t vaddr) const {
+    [[gnu::noinline]] uint32_t read32_slow(uint32_t vaddr) const {
         const uint8_t* p = translate(vaddr, 4);
         if (!p) throw_oob("read32", vaddr);
-        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
-               (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
     }
 
-    void write8(uint32_t vaddr, uint8_t val) {
+    [[gnu::noinline]] void write8_slow(uint32_t vaddr, uint8_t val) {
         if ((vaddr & ~31u) == kGatherPipe && pipe_hook) return pipe_hook(*this, val, 1);
         uint8_t* p = translate(vaddr, 1);
         if (!p) throw_oob("write8", vaddr);
         p[0] = val;
     }
 
-    void write16(uint32_t vaddr, uint16_t val) {
+    [[gnu::noinline]] void write16_slow(uint32_t vaddr, uint16_t val) {
         if ((vaddr & ~31u) == kGatherPipe && pipe_hook) return pipe_hook(*this, val, 2);
         uint8_t* p = translate(vaddr, 2);
         if (!p) throw_oob("write16", vaddr);
@@ -153,7 +216,7 @@ public:
         p[1] = uint8_t(val & 0xFF);
     }
 
-    void write32(uint32_t vaddr, uint32_t val) {
+    [[gnu::noinline]] void write32_slow(uint32_t vaddr, uint32_t val) {
         if ((vaddr & ~31u) == kGatherPipe && pipe_hook) return pipe_hook(*this, val, 4);
         uint8_t* p = translate(vaddr, 4);
         if (!p) throw_oob("write32", vaddr);
@@ -164,19 +227,17 @@ public:
         if (vaddr >= MMIO1_BASE) mmio_post_write32(vaddr, p);
     }
 
-    uint64_t read64(uint32_t vaddr) const {
-        return (uint64_t(read32(vaddr)) << 32) | uint64_t(read32(vaddr + 4));
-    }
+    SWA_HOT float read_f32(uint32_t vaddr) const { return std::bit_cast<float>(read32(vaddr)); }
+    SWA_HOT void write_f32(uint32_t vaddr, float v) { write32(vaddr, std::bit_cast<uint32_t>(v)); }
+    SWA_HOT double read_f64(uint32_t vaddr) const { return std::bit_cast<double>(read64(vaddr)); }
+    SWA_HOT void write_f64(uint32_t vaddr, double v) { write64(vaddr, std::bit_cast<uint64_t>(v)); }
 
-    void write64(uint32_t vaddr, uint64_t val) {
-        write32(vaddr, uint32_t(val >> 32));
-        write32(vaddr + 4, uint32_t(val & 0xFFFFFFFFu));
-    }
-
-    float read_f32(uint32_t vaddr) const { return std::bit_cast<float>(read32(vaddr)); }
-    void write_f32(uint32_t vaddr, float v) { write32(vaddr, std::bit_cast<uint32_t>(v)); }
-    double read_f64(uint32_t vaddr) const { return std::bit_cast<double>(read64(vaddr)); }
-    void write_f64(uint32_t vaddr, double v) { write64(vaddr, std::bit_cast<uint64_t>(v)); }
+    // kPow2[32 + e] = 2^e for e in -32..32
+    static inline const std::array<float, 65> kPow2 = [] {
+        std::array<float, 65> t{};
+        for (int e = -32; e <= 32; ++e) t[size_t(32 + e)] = std::ldexp(1.0f, e);
+        return t;
+    }();
 
     // GQR scale fields are 6-bit two's complement (-32..31)
     static int gqr_scale(uint32_t field) {
@@ -186,7 +247,7 @@ public:
 
     float read_psq(uint32_t vaddr, uint32_t gqr, int slot) const {
         const uint32_t ld_type = (gqr >> 16) & 7u;
-        const float scale = std::ldexp(1.0f, -gqr_scale(gqr >> 24));  // dequantize: value * 2^-scale
+        const float scale = kPow2[32 - gqr_scale(gqr >> 24)];  // dequantize: value * 2^-scale
         switch (ld_type) {
             case 0: return read_f32(vaddr + uint32_t(slot) * 4u);
             case 4: return float(read8(vaddr + uint32_t(slot))) * scale;
@@ -201,7 +262,7 @@ public:
 
     void write_psq(uint32_t vaddr, uint32_t gqr, int slot, float v) {
         const uint32_t st_type = gqr & 7u;
-        const float scale = std::ldexp(1.0f, gqr_scale(gqr >> 8));  // quantize: value * 2^scale
+        const float scale = kPow2[32 + gqr_scale(gqr >> 8)];  // quantize: value * 2^scale
         switch (st_type) {
             case 0: write_f32(vaddr + uint32_t(slot) * 4u, v); break;
             // Quantized stores saturate to the integer type's range (Broadway behavior)
@@ -227,6 +288,8 @@ private:
     std::vector<uint8_t> mem2_;
     std::vector<uint8_t> mmio1_;
     std::vector<uint8_t> mmio2_;
+    uint8_t* m1_ = mem1_.data();
+    uint8_t* m2_ = mem2_.data();
 };
 
 }  // namespace swa

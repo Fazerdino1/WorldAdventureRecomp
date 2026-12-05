@@ -6,6 +6,7 @@
 #include "os_sched.hpp"
 #include "rso_runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -179,6 +180,78 @@ void hle_airdrag_guard(PPCContext& ctx, WiiMemory& mem) {
     ctx.ps1[1] = 0.0f;
 }
 
+// --- SWA_ANIM_PROBE=1: once per second, ranges of the scale / quaternion values the nn animation code
+// builds bone matrices from (diagnosis of broken Werehog animations) ---
+RecompFunc g_lifted_nn_scale = nullptr;       // 0x804ABC94 nnScaleMatrix(dst, src, sx, sy, sz)
+RecompFunc g_lifted_nn_make_scale = nullptr;  // 0x804AB8EC nnMakeScaleMatrix(dst, sx, sy, sz)
+RecompFunc g_lifted_nn_quat_mtx = nullptr;    // 0x804ABB6C nnMakeQuaternionMatrix(dst, quat)
+
+struct ProbeStat {
+    const char* name;
+    uint64_t n = 0, bad = 0;
+    double lo = 1e30, hi = -1e30;
+    void add(double v) {
+        ++n;
+        if (!std::isfinite(v)) { ++bad; return; }
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+};
+ProbeStat g_probe_scale{"nnScaleMatrix s"}, g_probe_make_scale{"nnMakeScaleMatrix s"}, g_probe_quat{"quat |q|"};
+
+void probe_report() {
+    using clk = std::chrono::steady_clock;
+    static clk::time_point last = clk::now();
+    if (clk::now() - last < std::chrono::seconds(1)) return;
+    last = clk::now();
+    std::printf("[probe] frame %llu", gx::frame_count());
+    for (ProbeStat* p : {&g_probe_scale, &g_probe_make_scale, &g_probe_quat}) {
+        if (p->n) std::printf(" | %s n=%llu [%.4g .. %.4g] nonfinite=%llu", p->name, (unsigned long long)p->n, p->lo, p->hi,
+                              (unsigned long long)p->bad);
+        *p = ProbeStat{p->name};
+    }
+    std::printf("\n");
+}
+
+void hle_probe_nn_scale(PPCContext& ctx, WiiMemory& mem) {
+    for (int k = 1; k <= 3; ++k) g_probe_scale.add(ctx.f[k]);
+    probe_report();
+    g_lifted_nn_scale(ctx, mem);
+}
+
+void hle_probe_nn_make_scale(PPCContext& ctx, WiiMemory& mem) {
+    for (int k = 1; k <= 3; ++k) g_probe_make_scale.add(ctx.f[k]);
+    probe_report();
+    g_lifted_nn_make_scale(ctx, mem);
+}
+
+void hle_probe_nn_quat_mtx(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t q = ctx.r[4];
+    if (mem.translate(q, 16)) {
+        double n2 = 0;
+        for (uint32_t k = 0; k < 16; k += 4) n2 += double(mem.read_f32(q + k)) * mem.read_f32(q + k);
+        g_probe_quat.add(std::sqrt(n2));
+    }
+    probe_report();
+    g_lifted_nn_quat_mtx(ctx, mem);
+}
+
+// --- 60 FPS: the game asks for 30 FPS in gameplay (refresh / 2) and PAL refresh is 50 Hz ---
+RecompFunc g_lifted_set_frame_rate = nullptr;  // 0x80013A8C (this=r3, fps=r4: 30 -> refresh/2, 60 -> refresh)
+
+bool fps30_mode() {
+    static const bool on = std::getenv("SWA_FPS30") != nullptr;
+    return on;
+}
+
+void hle_set_frame_rate(PPCContext& ctx, WiiMemory& mem) {
+    if (ctx.r[4] == 30u) ctx.r[4] = 60u;
+    g_lifted_set_frame_rate(ctx, mem);
+}
+
+// CONF_GetEuRGB60: PAL60 enabled, so the game uses a 60 Hz refresh instead of 50 Hz
+void hle_conf_get_eurgb60(PPCContext& ctx, WiiMemory&) { ctx.r[3] = 1u; }
+
 void hle_vi_get_tv_format(PPCContext& ctx, WiiMemory&) {
     ctx.r[3] = 1u;  // VI_PAL (matching RSVP8P PAL disc)
     if (trace_enabled()) {
@@ -305,6 +378,7 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         sy = file_sy;
     }
     const bool shake = gxgl::wpad_shake();
+    const bool nshake = gxgl::wpad_nunchuk_shake();
 
     mem.zero_bytes(buf, 0x84u);
     // Edges are computed once per video frame so every KPADRead of that frame sees the same press
@@ -320,12 +394,9 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
     mem.write32(buf + 0x00u, frame_hold);
     mem.write32(buf + 0x04u, trig);
     mem.write32(buf + 0x08u, release);
-    const float wobble = shake ? 3.0f * std::sin(float(frame) * 1.7f) : 0.0f;
-    mem.write_f32(buf + 0x0Cu, wobble);  // acc (g units, remote held level)
+    // Acceleration is patched per sample below (a shake is analysed over the whole 200 Hz sample stream)
     mem.write_f32(buf + 0x10u, -1.0f);
-    mem.write_f32(buf + 0x14u, 0.0f);
-    mem.write_f32(buf + 0x18u, shake ? 3.0f : 1.0f);  // acc_value
-    mem.write_f32(buf + 0x1Cu, shake ? 2.0f : 0.0f);  // acc_speed
+    mem.write_f32(buf + 0x18u, 1.0f);  // acc_value
     // Pointer: only valid while aimed (mouse inside the window); otherwise the Wii Remote "points
     // away" and menus are driven with the D-pad / stick, as on a real console.
     float px = 0, py = 0;
@@ -351,7 +422,50 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
     mem.write_f32(buf + 0x64u, sy);
     mem.write_f32(buf + 0x6Cu, -1.0f);  // Nunchuk acc
     mem.write_f32(buf + 0x74u, 1.0f);
-    ctx.r[3] = 1u;
+
+    // A real Wii Remote reports at 200 Hz and KPADRead returns every sample since the last call (newest
+    // first): the game detects a shake from that stream, so emit as many samples as the elapsed time
+    // holds, each with the acceleration of a ~6 Hz swing peaking around 3.5 g.
+    using clk = std::chrono::steady_clock;
+    static clk::time_point last_read = clk::now();
+    static uint64_t sample_no = 0;
+    const clk::time_point now = clk::now();
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_read).count();
+    last_read = now;
+    const uint32_t n = std::clamp<uint32_t>(uint32_t(elapsed_us / 5000), 1u, std::min<uint32_t>(length, 16u));
+    sample_no += n;
+    static float prev_mag = 1.0f;
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t sb = buf + k * 0x84u;
+        if (k > 0) {
+            mem.write_bytes(sb, mem.translate(buf, 0x84u), 0x84u);
+            mem.write32(sb + 0x04u, 0u);  // a press/release edge belongs to the newest sample only
+            mem.write32(sb + 0x08u, 0u);
+        }
+        const float t = float(sample_no - k) / 200.0f;
+        const float w = 2.0f * 3.14159265f * 6.0f * t;
+        const float ax = shake ? 3.5f * std::sin(w) : 0.0f;
+        const float ay = shake ? -1.0f + 3.0f * std::sin(w + 0.8f) : -1.0f;
+        const float az = shake ? 2.5f * std::sin(w + 1.6f) : 0.0f;
+        const float mag = std::sqrt(ax * ax + ay * ay + az * az);
+        mem.write_f32(sb + 0x0Cu, ax);
+        mem.write_f32(sb + 0x10u, ay);
+        mem.write_f32(sb + 0x14u, az);
+        mem.write_f32(sb + 0x18u, mag);                       // acc_value
+        mem.write_f32(sb + 0x1Cu, std::fabs(mag - prev_mag));  // acc_speed
+        if (k == 0) prev_mag = mag;
+        // Nunchuk acceleration (ex_status.fs.acc / acc_value / acc_speed), same swing when shaken
+        const float nx = nshake ? 3.0f * std::sin(w + 0.4f) : 0.0f;
+        const float ny = nshake ? -1.0f + 2.5f * std::sin(w + 1.2f) : -1.0f;
+        const float nz = nshake ? 2.0f * std::sin(w + 2.0f) : 0.0f;
+        const float nmag = std::sqrt(nx * nx + ny * ny + nz * nz);
+        mem.write_f32(sb + 0x68u, nx);
+        mem.write_f32(sb + 0x6Cu, ny);
+        mem.write_f32(sb + 0x70u, nz);
+        mem.write_f32(sb + 0x74u, nmag);
+        mem.write_f32(sb + 0x78u, nshake ? 1.5f : 0.0f);
+    }
+    ctx.r[3] = n;
 }
 
 void hle_wpad_get_status(PPCContext& ctx, WiiMemory&) {
@@ -594,6 +708,11 @@ void swa_register_sdk_hle() {
     swa_register_func(0x8043B010u, &hle_dvd_get_drive_status);
     swa_register_func(0x80415E50u, &hle_construct_array);
     swa_register_func(0x8046F9DCu, &hle_wpad_control);
+    if (!fps30_mode()) {
+        swa_register_func(0x8043C99Cu, &hle_conf_get_eurgb60);
+        g_lifted_set_frame_rate = dispatch_table().at(0x80013A8Cu);
+        swa_register_func(0x80013A8Cu, &hle_set_frame_rate);
+    }
     if (std::getenv("SWA_NO_NAN_GUARD") == nullptr) {
         g_lifted_castray = dispatch_table().at(0x805CCF7Cu);
         swa_register_func(0x805CCF7Cu, &hle_castray_guard);
@@ -605,6 +724,14 @@ void swa_register_sdk_hle() {
         swa_register_func(0x800AFAC8u, &hle_airdrag_guard<&g_lifted_airdrag_up, 0x800AFAC8u>);
         g_lifted_airdrag_down = dispatch_table().at(0x800AFA60u);
         swa_register_func(0x800AFA60u, &hle_airdrag_guard<&g_lifted_airdrag_down, 0x800AFA60u>);
+    }
+    if (std::getenv("SWA_ANIM_PROBE")) {
+        g_lifted_nn_scale = dispatch_table().at(0x804ABC94u);
+        swa_register_func(0x804ABC94u, &hle_probe_nn_scale);
+        g_lifted_nn_make_scale = dispatch_table().at(0x804AB8ECu);
+        swa_register_func(0x804AB8ECu, &hle_probe_nn_make_scale);
+        g_lifted_nn_quat_mtx = dispatch_table().at(0x804ABB6Cu);
+        swa_register_func(0x804ABB6Cu, &hle_probe_nn_quat_mtx);
     }
     sched_register_hle();
     ax_register_hle(dispatch_table());

@@ -46,6 +46,8 @@ struct DrawState {
 bool init();
 /// Releases the GL context from the calling thread so another thread can render.
 void release_context();
+/// Makes the GL context current on the calling thread (the GX thread, once at start).
+void acquire_context();
 bool available();
 
 /// GX primitives are converted to triangles by the caller.
@@ -71,8 +73,10 @@ bool pump_events();
 /// Keyboard-driven controller state (bit layout of WPAD buttons).
 uint32_t wpad_buttons();
 void wpad_stick(float& x, float& y);
-/// True while the "shake the Wii Remote" key (M) or R3 is held.
+/// True while the Wii Remote is shaken: M, gamepad LT / X, or a second A press in the air (homing attack).
 bool wpad_shake();
+/// True while the Nunchuk is shaken: N or gamepad Y (Werehog left punch).
+bool wpad_nunchuk_shake();
 /// Fast-forward factor: 4 while Tab (keyboard) or Back/View (gamepad) is held, else 1.
 int turbo_speed();
 void set_remote_turbo(bool on);

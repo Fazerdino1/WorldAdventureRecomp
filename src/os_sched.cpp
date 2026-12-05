@@ -55,7 +55,9 @@ void (*g_sync_hook)(WiiMemory&) = nullptr;
 void (*g_switch_hook)() = nullptr;
 int (*g_speed_provider)() = nullptr;
 std::mutex g_clock_mutex;
-std::deque<InterruptHandler> g_pending;  // guarded by the baton (only the running thread touches it)
+std::deque<InterruptHandler> g_pending;  // posted by any host thread (the GX thread too), run by the baton holder
+std::mutex g_pending_mutex;
+std::condition_variable g_pending_cv;  // wakes the idle loop as soon as an interrupt is posted
 std::chrono::steady_clock::time_point g_next_retrace;
 std::chrono::steady_clock::time_point g_next_audio;
 
@@ -123,9 +125,14 @@ void raise_interrupt(PPCContext& ctx, WiiMemory& mem, uint32_t interrupt) {
 // Delivers every interrupt that is due; returns true if any was delivered.
 bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     bool delivered = false;
-    while (!g_pending.empty()) {
-        InterruptHandler h = std::move(g_pending.front());
-        g_pending.pop_front();
+    for (;;) {
+        InterruptHandler h;
+        {
+            std::lock_guard lk(g_pending_mutex);
+            if (g_pending.empty()) break;
+            h = std::move(g_pending.front());
+            g_pending.pop_front();
+        }
         run_in_interrupt(ctx, mem, h);
         delivered = true;
     }
@@ -213,7 +220,10 @@ void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield) {
             // Sleep (in host time) until the next emulated event
             const auto wait = std::min(g_next_retrace, g_next_audio) - sched_clock();
             const int speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
-            if (wait.count() > 0) std::this_thread::sleep_for(wait / speed);
+            if (wait.count() > 0) {
+                std::unique_lock lk(g_pending_mutex);
+                g_pending_cv.wait_for(lk, wait / speed, [] { return !g_pending.empty(); });
+            }
         }
     }
     mem.write32(kRunQueueHintAddr, 0u);
@@ -273,7 +283,11 @@ void sched_poll(PPCContext& ctx, WiiMemory& mem) {
 }
 
 void sched_post_interrupt(InterruptHandler handler) {
-    g_pending.push_back(std::move(handler));
+    {
+        std::lock_guard lk(g_pending_mutex);
+        g_pending.push_back(std::move(handler));
+    }
+    g_pending_cv.notify_all();
 }
 
 bool sched_in_interrupt() { return g_in_interrupt; }

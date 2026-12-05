@@ -111,12 +111,26 @@ Dernière mise à jour : 2026-12-04
 - Analyse multi-agents (5 Claude + 5 Gemini 4 Neon via `agy -p` dans une copie isolée) : timing/dt écarté (pas d'horloge dans la logique, dt fixe). Constat annexe : le jeu croit être en PAL 50 Hz (`hle_vi_get_tv_format` = VI_PAL, `CONF_GetEuRGB60` = 0) → logique à 25 Hz (dt 0,04) alors que les retraces sont cadencés à 60 Hz → piste pour les 60 FPS.
 - Proposé non appliqué : `SWA_BACKEDGE()` (scheduler sur branches arrière, pour boucles d'attente sans appel).
 
+## 1 decies. Performance et manette (2026-12-05)
+
+- Profileur intégré `SWA_PROFILE=1` (SIGPROF 1 kHz → `swa_profile.txt`, lu par `tools/prof_report.py`).
+- Gains : parseur GX sans snprintf par commande ; regroupement des draws GL à état identique (`flush_batch` avant TLUT, copie EFB, release) ; plus de `glGetError` par draw ; chemin rapide dans `swa_call` (table plate directe si aucune variable de debug) ; accès mémoire `read/write8..64` inline (MEM1/MEM2 en une comparaison + bswap, reste en `*_slow`) ; table de puissances pour les échelles GQR ; logs NaN désactivés par défaut (`SWA_NAN_LOG=1`) ; `-fwrapv` aussi sur le code généré. Mesuré par l'utilisateur : 10 → 30 FPS en jeu (avant les accès mémoire inline).
+- Rythme : le jeu attend `retraces ≥ 60/cible` (0x80026938) ; en jeu il demande 30 FPS via `sub_80013A8C(this, 30)` (= rafraîchissement/2) et le PAL est à 50 Hz. Forcé à 60 : `CONF_GetEuRGB60` (0x8043C99C) → 1 et 30 → 60 dans 0x80013A8C (`SWA_FPS30=1` pour l'original).
+- Manette : homing attack Wii = secouer la Wiimote en l'air (boost au sol) → X et R3 = secousse ; stick droit libre (sa détection de secousse déclenchait des actions involontaires).
+- Mesure utilisateur ensuite : 30–48 FPS en jeu. Profil : ~70 % dans GX logiciel (draw/decode_vertex/attr_fmt/light_channel/pipe_write, 3 copies de chaque Vertex de 160 o) + pilote NVIDIA (MakeCurrent à chaque changement de thread invité) ; code du jeu ~15 %.
+- **Thread GX dédié** (comme le GPU réel) : `pipe_write` empile dans `g_stage`, remis au thread GX au hook de synchro (`kick`, file max 4 Mo = FIFO pleine qui bloque le CPU) ; le contexte GL appartient au thread GX (`gxgl::acquire_context`) ; `g_pending` (interruptions) protégé par mutex et la boucle idle se réveille dès qu'une interruption est postée (PE finish/token du thread GX). `SWA_GX_SYNC=1` = ancien mode. `pipe_write` lit PI/CP directement dans le bloc MMIO ; buffers de draw réutilisés.
+- Secousse : `KPADRead` renvoie maintenant tous les échantillons à 200 Hz écoulés depuis l'appel précédent (le jeu demande 16 et analyse le flux, 0x801AE4A8 → 0x801B0B94), onde de ~6 Hz à ±3,5 g. Avant : boost seulement en l'air.
+- Manette façon Sonic Unleashed HD (demande utilisateur, boost sur LT) : A saut, 2e appui A < 1,1 s = secousse 120 ms (homing), LT/X secousse (boost / poing), B → Z (glissade, drift, écrasement), LB/RB → B + stick Nunchuk ±1 pendant 150 ms (pas de côté), Y → secousse Nunchuk (acc 0x68–0x78), RT → B, R3 → C, L3 → 1 (`gxgl::wpad_buttons`). Mesure après thread GX : ~60 FPS en jeu, creux 45–55 ; 140 FPS sur un écran de chargement ; nom de voix corrompu `V_:?.ADX` à corriger.
+- Loup-garou en boule (membres repliés, Sonic/Chip OK, indépendant du thread GX et des 60 FPS) : la matrice par défaut des sommets venait des registres CP 0x30/0x40 ; elle vient maintenant des registres XF 0x1018/0x1019 (ce qu'utilise l'unité de transformation et Dolphin ; les display lists peuvent ne charger que la copie XF). À confirmer en jeu. Aussi : `mtcrf` respecte son masque CRM (lifter).
+- Fermeture de fenêtre : `std::_Exit` (std::exit abortait sur les threads invités).
+- Dépôt public : https://github.com/Fazerdino1/WorldAdventureRecomp (sans données du jeu ni code généré).
+
 ## 2. Point d'arrêt actuel
 
 - Boot → titre → premier niveau jouable. Le chargement après le niveau 1 fonctionne (voir 1 nonies).
 
 ## 3. Suite
 
-1. 60 FPS : mode PAL 50 Hz/EuRGB60 → logique 25 Hz, puis profilage ; rendu (lignes/points 0xA8/0xB0, fog, textures indirectes).
+1. Vérifier 60 FPS constants en jeu (profil `SWA_PROFILE=1`) ; rendu (lignes/points 0xA8/0xB0, fog, textures indirectes).
 2. Icônes Mii/sauvegarde invisibles ; horloge (RTC) non émulée (date 01/01/2000).
 3. Pointeur Wiimote au stick droit pour les joueurs manette.
