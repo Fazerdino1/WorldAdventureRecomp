@@ -1,0 +1,28 @@
+=== main.dol ===
+Entry Point: 0x8000403C
+BSS:         0x80760280 (size 0x001140E4)
+  TEXT0  file=0x000100 vaddr=0x80004000..0x800064E0 size=0x0024E0
+  TEXT1  file=0x0025E0 vaddr=0x80007FC0..0x8066B240 size=0x663280
+  DATA0  file=0x665860 vaddr=0x800064E0..0x800073E0 size=0x000F00
+  DATA1  file=0x666760 vaddr=0x800073E0..0x80007FC0 size=0x000BE0
+  DATA2  file=0x667340 vaddr=0x8066B240..0x8066B7E0 size=0x0005A0
+  DATA3  file=0x6678E0 vaddr=0x8066B7E0..0x8066B800 size=0x000020
+  DATA4  file=0x667900 vaddr=0x8066B800..0x80704CA0 size=0x0994A0
+  DATA5  file=0x700DA0 vaddr=0x80704CA0..0x80760280 size=0x05B5E0
+  DATA6  file=0x75C380 vaddr=0x80868980..0x8086EA40 size=0x0060C0
+  DATA7  file=0x762440 vaddr=0x8086FF80..0x80874340 size=0x0043C0
+
+=== ProjectSWA_R.sel (ProjectSWA_R.elf) ===
+
+=== moduleA.rso (d:\SWA\trunk\prog\rso_conv\moduleA.plf) ===
+  BSS size: 0x01E2CC (sec 0)
+  Prolog:   sec=1 off=0x000000
+  Epilog:   sec=1 off=0x00004C
+  Internal relocs: 118314
+  External relocs: 30108
+  sec[01] file=0x0000F0 size=0x26881C
+  sec[02] file=0x26890C size=0x0001FC
+  sec[03] file=0x268B08 size=0x00000C
+  sec[04] file=0x268B20 size=0x03FFA0
+  sec[05] file=0x2A8AC0 size=0x0337E8
+  sec[06] file=0x000000 size=0x01E2CC

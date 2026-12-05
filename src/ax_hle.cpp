@@ -1,0 +1,212 @@
+#include "ax_hle.hpp"
+
+#include "gx_gl.hpp"
+#include "os_sched.hpp"
+#include "sdk_hle.hpp"
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+namespace swa {
+
+namespace {
+
+// AX (RVL SDK) layout in this build
+constexpr uint32_t kAXOutNewFrame = 0x8040456Cu;
+constexpr uint32_t kAXDSPResumeCallback = 0x80404888u;  // marks the DSP ready for the next frame
+constexpr uint32_t kPBArray = 0x807B86C0u;              // DSP-side AXPB[96]
+constexpr uint32_t kNumVoices = 96u;
+constexpr uint32_t kPBSize = 0x140u;
+constexpr uint32_t kSamplesPerFrame = 96u;              // 3 ms at 32 kHz
+
+// AXPB (Wii) field offsets
+constexpr uint32_t PB_RUNNING = 0x10, PB_IS_STREAM = 0x12, PB_MIX_MAIN_L = 0x14, PB_MIX_MAIN_R = 0x18;
+constexpr uint32_t PB_VOL = 0x6A, PB_VOL_DELTA = 0x6C;
+constexpr uint32_t PB_LOOPING = 0x6E, PB_FORMAT = 0x70, PB_LOOP_ADDR = 0x72, PB_END_ADDR = 0x76, PB_CUR_ADDR = 0x7A;
+constexpr uint32_t PB_COEFS = 0x7E, PB_PRED_SCALE = 0xA0, PB_YN1 = 0xA2, PB_YN2 = 0xA4;
+constexpr uint32_t PB_RATIO = 0xA6, PB_FRAC = 0xAA, PB_LAST_SAMPLES = 0xAC;
+constexpr uint32_t PB_LOOP_PRED_SCALE = 0xB4, PB_LOOP_YN1 = 0xB6, PB_LOOP_YN2 = 0xB8;
+constexpr uint16_t FMT_ADPCM = 0x00, FMT_PCM16 = 0x0A, FMT_PCM8 = 0x19;
+
+RecompFunc g_lifted_new_frame = nullptr;
+
+uint32_t rd32h(WiiMemory& m, uint32_t a) { return (uint32_t(m.read16(a)) << 16) | m.read16(a + 2); }
+void wr32h(WiiMemory& m, uint32_t a, uint32_t v) {
+    m.write16(a, uint16_t(v >> 16));
+    m.write16(a + 2, uint16_t(v));
+}
+uint32_t to_virtual(uint32_t phys_byte) { return (phys_byte & 0x3FFFFFFFu) | 0x80000000u; }
+
+// --- SDL audio output (dlopen'ed, queue based) ---------------------------------------------------
+struct SdlAudioSpec {
+    int freq;
+    uint16_t format;
+    uint8_t channels;
+    uint8_t silence;
+    uint16_t samples;
+    uint16_t padding;
+    uint32_t size;
+    void* callback;
+    void* userdata;
+};
+struct Audio {
+    bool tried = false;
+    uint32_t dev = 0;
+    int (*QueueAudio)(uint32_t, const void*, uint32_t) = nullptr;
+    uint32_t (*GetQueuedAudioSize)(uint32_t) = nullptr;
+} g_audio;
+
+void audio_init() {
+    g_audio.tried = true;
+    if (const char* e = std::getenv("SWA_NO_AUDIO"); e && e[0] == '1') return;
+    void* lib = dlopen("libSDL2-2.0.so.0", RTLD_NOW);
+    if (!lib) return;
+    auto init_sub = reinterpret_cast<int (*)(uint32_t)>(dlsym(lib, "SDL_InitSubSystem"));
+    auto open_dev = reinterpret_cast<uint32_t (*)(const char*, int, const SdlAudioSpec*, SdlAudioSpec*, int)>(
+        dlsym(lib, "SDL_OpenAudioDevice"));
+    auto pause = reinterpret_cast<void (*)(uint32_t, int)>(dlsym(lib, "SDL_PauseAudioDevice"));
+    g_audio.QueueAudio = reinterpret_cast<int (*)(uint32_t, const void*, uint32_t)>(dlsym(lib, "SDL_QueueAudio"));
+    g_audio.GetQueuedAudioSize = reinterpret_cast<uint32_t (*)(uint32_t)>(dlsym(lib, "SDL_GetQueuedAudioSize"));
+    if (!init_sub || !open_dev || !pause || !g_audio.QueueAudio || !g_audio.GetQueuedAudioSize) return;
+    setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);
+    if (init_sub(0x10u) != 0) return;  // SDL_INIT_AUDIO
+    SdlAudioSpec want{};
+    want.freq = 32000;
+    want.format = 0x8010;  // AUDIO_S16LSB
+    want.channels = 2;
+    want.samples = 512;
+    SdlAudioSpec have{};
+    g_audio.dev = open_dev(nullptr, 0, &want, &have, 0);
+    if (g_audio.dev) {
+        pause(g_audio.dev, 0);
+        std::cout << "[AX] audio output 32 kHz stereo\n";
+    }
+}
+
+void audio_push(const std::vector<int16_t>& stereo) {
+    if (!g_audio.tried) audio_init();
+    if (!g_audio.dev || gxgl::turbo_speed() > 1) return;  // muted while fast-forwarding
+    // Keep latency bounded (~100 ms): drop frames if the host consumes slower than the game produces
+    if (g_audio.GetQueuedAudioSize(g_audio.dev) > 32000u * 4u / 10u) return;
+    g_audio.QueueAudio(g_audio.dev, stereo.data(), uint32_t(stereo.size() * sizeof(int16_t)));
+}
+
+// --- Voice processing (what the AX DSP ucode does for one frame) ---------------------------------
+
+struct Voice {
+    WiiMemory& m;
+    uint32_t pb;
+    uint16_t format;
+    uint32_t cur, end, loop;
+    bool looping, stream;
+    bool running = true;
+    uint16_t ps;
+    int16_t yn1, yn2;
+
+    int16_t next() {
+        int32_t s = 0;
+        if (format == FMT_ADPCM) {
+            if ((cur & 15u) == 0) {
+                ps = m.read8(to_virtual(cur >> 1));
+                cur += 2;
+            }
+            const uint8_t byte = m.read8(to_virtual(cur >> 1));
+            int32_t nib = (cur & 1u) ? (byte & 15) : (byte >> 4);
+            if (nib >= 8) nib -= 16;
+            const int32_t pred = (ps >> 4) & 7, scale = 1 << (ps & 15);
+            const int32_t c1 = int16_t(m.read16(pb + PB_COEFS + pred * 4)), c2 = int16_t(m.read16(pb + PB_COEFS + pred * 4 + 2));
+            s = ((scale * nib) << 11) + 1024 + c1 * yn1 + c2 * yn2;
+            s >>= 11;
+            s = std::clamp(s, -32768, 32767);
+            yn2 = yn1;
+            yn1 = int16_t(s);
+        } else if (format == FMT_PCM16) {
+            s = int16_t(m.read16(to_virtual(cur * 2u)));
+        } else {
+            s = int32_t(int8_t(m.read8(to_virtual(cur)))) << 8;
+        }
+        if (cur >= end) {
+            if (looping) {
+                cur = loop;
+                if (format == FMT_ADPCM && !stream) {
+                    ps = m.read16(pb + PB_LOOP_PRED_SCALE);
+                    yn1 = int16_t(m.read16(pb + PB_LOOP_YN1));
+                    yn2 = int16_t(m.read16(pb + PB_LOOP_YN2));
+                }
+            } else {
+                running = false;
+                cur = end;
+            }
+        } else {
+            ++cur;
+        }
+        return int16_t(s);
+    }
+};
+
+void dsp_frame(WiiMemory& mem) {
+    std::vector<int32_t> mix_l(kSamplesPerFrame, 0), mix_r(kSamplesPerFrame, 0);
+    for (uint32_t v = 0; v < kNumVoices; ++v) {
+        const uint32_t pb = kPBArray + v * kPBSize;
+        if (mem.read16(pb + PB_RUNNING) != 1) continue;
+        Voice voice{mem, pb, mem.read16(pb + PB_FORMAT), rd32h(mem, pb + PB_CUR_ADDR), rd32h(mem, pb + PB_END_ADDR),
+                    rd32h(mem, pb + PB_LOOP_ADDR), mem.read16(pb + PB_LOOPING) != 0, mem.read16(pb + PB_IS_STREAM) != 0};
+        if (voice.format != FMT_ADPCM && voice.format != FMT_PCM16 && voice.format != FMT_PCM8) continue;
+        voice.ps = mem.read16(pb + PB_PRED_SCALE);
+        voice.yn1 = int16_t(mem.read16(pb + PB_YN1));
+        voice.yn2 = int16_t(mem.read16(pb + PB_YN2));
+        const uint32_t ratio = rd32h(mem, pb + PB_RATIO);
+        uint32_t frac = mem.read16(pb + PB_FRAC);
+        int16_t last = int16_t(mem.read16(pb + PB_LAST_SAMPLES + 6));
+        uint32_t vol = mem.read16(pb + PB_VOL);
+        const int16_t vol_delta = int16_t(mem.read16(pb + PB_VOL_DELTA));
+        const int32_t main_l = mem.read16(pb + PB_MIX_MAIN_L), main_r = mem.read16(pb + PB_MIX_MAIN_R);
+        for (uint32_t i = 0; i < kSamplesPerFrame && voice.running; ++i) {
+            frac += ratio;
+            while (frac >= 0x10000u && voice.running) {
+                frac -= 0x10000u;
+                last = voice.next();
+            }
+            const int64_t s = int64_t(last) * int64_t(vol) >> 15;
+            mix_l[i] += int32_t(s * main_l >> 15);
+            mix_r[i] += int32_t(s * main_r >> 15);
+            vol = uint32_t(std::clamp<int32_t>(int32_t(vol) + vol_delta, 0, 0xFFFF));
+        }
+        wr32h(mem, pb + PB_CUR_ADDR, voice.cur);
+        mem.write16(pb + PB_FRAC, uint16_t(frac));
+        mem.write16(pb + PB_LAST_SAMPLES + 6, uint16_t(last));
+        mem.write16(pb + PB_PRED_SCALE, voice.ps);
+        mem.write16(pb + PB_YN1, uint16_t(voice.yn1));
+        mem.write16(pb + PB_YN2, uint16_t(voice.yn2));
+        mem.write16(pb + PB_VOL, uint16_t(vol));
+        if (!voice.running) mem.write16(pb + PB_RUNNING, 0);
+    }
+    std::vector<int16_t> out(kSamplesPerFrame * 2);
+    for (uint32_t i = 0; i < kSamplesPerFrame; ++i) {
+        out[i * 2] = int16_t(std::clamp(mix_l[i], -32768, 32767));
+        out[i * 2 + 1] = int16_t(std::clamp(mix_r[i], -32768, 32767));
+    }
+    audio_push(out);
+}
+
+// __AXOutNewFrame: the lifted code syncs PBs and sends the command list; the "DSP" then renders
+// the frame here and reports completion through the task's resume callback.
+void hle_ax_out_new_frame(PPCContext& ctx, WiiMemory& mem) {
+    g_lifted_new_frame(ctx, mem);
+    dsp_frame(mem);
+    sched_post_interrupt([](PPCContext& ictx, WiiMemory& m) { swa_call(ictx, m, kAXDSPResumeCallback); });
+}
+
+}  // namespace
+
+void ax_register_hle(std::unordered_map<uint32_t, RecompFunc>& table) {
+    g_lifted_new_frame = table.at(kAXOutNewFrame);
+    swa_register_func(kAXOutNewFrame, &hle_ax_out_new_frame);
+}
+
+}  // namespace swa

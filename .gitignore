@@ -1,0 +1,24 @@
+# Game data: copyrighted, never committed (bring your own copy of the game)
+*.rvz
+*.iso
+*.wbfs
+extracted/
+nand/
+
+# Code generated from the game's executable (rebuild it with the lifters)
+src/generated/
+src/generated_rso/
+
+# Build output
+build/
+tools/__pycache__/
+
+# Third-party binaries
+tools/nodtool
+
+# Runtime logs, captures and profiles
+crash_log.txt
+*.ppm
+swa_profile.txt
+trace_request
+dump_request

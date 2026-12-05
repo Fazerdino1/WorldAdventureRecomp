@@ -1,0 +1,51 @@
+=== main.dol PowerPC Static Analysis ===
+Total TEXT instructions: 1,676,760 (6.40 MB)
+Estimated functions (bl targets + SEL): 30,931
+blr instructions: 40,533
+bctr/bctrl instructions (indirect jumps/calls): 6,524
+Paired-single SIMD instructions: 12,426 (0.74%)
+
+=== Direct calls from __start (0x8000403C) ===
+  0x8000403C: bl 0x800041A8  
+  0x80004040: bl 0x800042E0  
+  0x80004054: bl 0x80004238  
+  0x800040C8: bl 0x80004028  
+  0x80004158: bl 0x803E3D74  
+  0x8000415C: bl 0x803E491C  
+  0x80004180: bl 0x80004000  
+  0x80004184: bl 0x80004034  
+  0x80004190: bl 0x80430CE0  
+  0x80004194: bl 0x803F19D0  
+  0x800041A0: bl 0x80026860  
+
+=== Top 30 most-called functions ===
+  0x800166E8 ( 7513 calls)  <unknown>
+  0x8000FE48 ( 2761 calls)  operator delete (__dl__FPv)
+  0x8000FDF0 ( 2045 calls)  operator new (__nw__FUl)
+  0x8000A230 ( 1832 calls)  <unknown>
+  0x800189F0 ( 1507 calls)  <unknown>
+  0x80016730 ( 1499 calls)  <unknown>
+  0x8015CAB8 ( 1464 calls)  <unknown>
+  0x80131350 ( 1380 calls)  destructor  (__dt__14SquirrelObjectFv)
+  0x8015EDB8 ( 1279 calls)  <unknown>
+  0x8002E644 (  988 calls)  <unknown>
+  0x803EA60C (  756 calls)  <unknown>
+  0x80004338 (  742 calls)  memcpy
+  0x80416070 (  723 calls)  __ptmf_scall
+  0x8001F1D0 (  668 calls)  <unknown>
+  0x80509C0C (  660 calls)  <unknown>
+  0x80131E6C (  634 calls)  SquirrelObject::GetValue
+  0x803EA5E4 (  622 calls)  <unknown>
+  0x80057438 (  602 calls)  <unknown>
+  0x8041E63C (  595 calls)  sprintf
+  0x800986E4 (  594 calls)  <unknown>
+  0x80030270 (  563 calls)  <unknown>
+  0x8000443C (  556 calls)  memset
+  0x8001677C (  488 calls)  <unknown>
+  0x8015CFCC (  454 calls)  <unknown>
+  0x800301FC (  440 calls)  <unknown>
+  0x8009F328 (  439 calls)  <unknown>
+  0x800AF534 (  428 calls)  <unknown>
+  0x8000CA5C (  424 calls)  <unknown>
+  0x8000AED8 (  420 calls)  <unknown>
+  0x8015D414 (  419 calls)  <unknown>

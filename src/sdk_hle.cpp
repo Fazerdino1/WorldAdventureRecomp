@@ -1,0 +1,936 @@
+#include "sdk_hle.hpp"
+#include "gx.hpp"
+
+#include "ax_hle.hpp"
+#include "gx_gl.hpp"
+#include "os_sched.hpp"
+#include "rso_runtime.hpp"
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <thread>
+#include <unordered_map>
+#include <mutex>
+#include <unordered_set>
+
+namespace swa {
+
+namespace {
+const DvdFst* g_dvd_fst = nullptr;
+
+bool trace_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("SWA_TRACE");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+uint32_t env_u32(const char* name, uint32_t fallback) {
+    const char* env = std::getenv(name);
+    return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 0)) : fallback;
+}
+
+std::unordered_map<uint32_t, RecompFunc>& dispatch_table() {
+    static std::unordered_map<uint32_t, RecompFunc> tbl;
+    return tbl;
+}
+
+// Reports libm results that are NaN although the inputs were finite (domain errors)
+void check_math(const char* name, double in1, double in2, double out) {
+    if (out == out || in1 != in1 || in2 != in2) return;
+    static int reported = 0;
+    if (reported++ < 40) {
+        const PPCContext* c = g_current_ctx;
+        std::printf("  [NaN] %s(%.9g, %.9g) -> NaN (lr=0x%08X)\n", name, in1, in2, c ? c->lr : 0u);
+    }
+}
+
+void hle_cosf(PPCContext& ctx, WiiMemory&) {
+    ctx.f[1] = static_cast<double>(std::cos(static_cast<float>(ctx.f[1])));
+}
+
+void hle_sinf(PPCContext& ctx, WiiMemory&) {
+    ctx.f[1] = static_cast<double>(std::sin(static_cast<float>(ctx.f[1])));
+}
+
+void hle_tanf(PPCContext& ctx, WiiMemory&) {
+    ctx.f[1] = static_cast<double>(std::tan(static_cast<float>(ctx.f[1])));
+}
+
+void hle_acosf(PPCContext& ctx, WiiMemory&) {
+    const double in1 = ctx.f[1], in2 = ctx.f[2];
+    ctx.f[1] = static_cast<double>(std::acos(static_cast<float>(ctx.f[1])));
+    check_math("acosf", in1, in2, ctx.f[1]);
+}
+
+void hle_atan2f(PPCContext& ctx, WiiMemory&) {
+    const double in1 = ctx.f[1], in2 = ctx.f[2];
+    ctx.f[1] = static_cast<double>(std::atan2(static_cast<float>(ctx.f[1]),
+                                              static_cast<float>(ctx.f[2])));
+    check_math("atan2f", in1, in2, ctx.f[1]);
+}
+
+void hle_fabsf(PPCContext& ctx, WiiMemory&) {
+    ctx.f[1] = static_cast<double>(std::fabs(static_cast<float>(ctx.f[1])));
+}
+
+void hle_sqrtf(PPCContext& ctx, WiiMemory&) {
+    const double in1 = ctx.f[1], in2 = ctx.f[2];
+    ctx.f[1] = static_cast<double>(std::sqrt(static_cast<float>(ctx.f[1])));
+    check_math("sqrtf", in1, in2, ctx.f[1]);
+}
+
+void hle_hypotf(PPCContext& ctx, WiiMemory&) {
+    ctx.f[1] = static_cast<double>(std::hypot(static_cast<float>(ctx.f[1]),
+                                              static_cast<float>(ctx.f[2])));
+}
+
+void hle_powf(PPCContext& ctx, WiiMemory&) {
+    const double in1 = ctx.f[1], in2 = ctx.f[2];
+    ctx.f[1] = static_cast<double>(std::pow(static_cast<float>(ctx.f[1]),
+                                            static_cast<float>(ctx.f[2])));
+    check_math("powf", in1, in2, ctx.f[1]);
+}
+
+void hle_rand(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = static_cast<uint32_t>(std::rand() & 0x7FFF);
+}
+
+RecompFunc g_lifted_os_init = nullptr;
+
+// OSInit runs as lifted code; the scheduler then adopts the DefaultThread it set up
+void hle_os_init(PPCContext& ctx, WiiMemory& mem) {
+    g_lifted_os_init(ctx, mem);
+    swa::sched_adopt_current_thread(mem);
+    std::cout << "  [HLE] OSInit() done: ArenaLo=0x" << std::hex << mem.read32(0x80000030u)
+              << " ArenaHi=0x" << mem.read32(0x80000034u) << std::dec << "\n";
+}
+
+// --- Non-finite physics guards: the game must never freeze on an inf/NaN (disable with SWA_NO_NAN_GUARD) ---
+RecompFunc g_lifted_castray = nullptr;              // 0x805CCF7C hkp3AxisSweep::castRay(this=r3, input=r4, ...)
+RecompFunc g_lifted_set_velocity = nullptr;         // 0x800B00A0 player velocity setter (player=r3, const CVector*=r4)
+RecompFunc g_lifted_proxy_set_velocity = nullptr;   // 0x8015569C CCharacterProxy::SetVelocity(this=r3, const CVector&=r4)
+RecompFunc g_lifted_airdrag_up = nullptr;           // 0x800AFAC8 AirDrag coef param(2)/param(0x63)^2*[952]
+RecompFunc g_lifted_airdrag_down = nullptr;         // 0x800AFA60 AirDrag coef param(2)/param(0x62)^2*[952]
+
+bool guest_vec3_finite(WiiMemory& mem, uint32_t a) {
+    if (!mem.translate(a, 12)) return false;
+    for (uint32_t k = 0; k < 12; k += 4)
+        if (!std::isfinite(mem.read_f32(a + k))) return false;
+    return true;
+}
+
+// A NaN ray makes the 3-axis DDA loop (exit test fcmpo f2,f28 @0x805CDA84 / bgt @0x805CDA90) never exit:
+// drop such casts (= no broadphase hit) instead of hanging. A real Wii would hang too, the guard only hides it.
+void hle_castray_guard(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t in = ctx.r[4];
+    bool ok = guest_vec3_finite(mem, in);
+    const int32_t n = int32_t(mem.read32(in + 16));
+    const uint32_t to = mem.read32(in + 20), stride = mem.read32(in + 24);
+    ok = ok && n >= 0 && n <= 4096;
+    for (int32_t i = 0; ok && i < n; ++i) ok = guest_vec3_finite(mem, to + uint32_t(i) * stride);
+    if (ok) {
+        g_lifted_castray(ctx, mem);
+        return;
+    }
+    static int warned = 0;
+    if (warned++ < 8) std::printf("  [GUARD] castRay 0x805CCF7C with non-finite ray skipped (lr=0x%08X)\n", ctx.lr);
+}
+
+// Calls `orig` with r4 replaced by a zero vector in a temporary guest stack frame (r4 may point to a global)
+void call_with_zero_vec(PPCContext& ctx, WiiMemory& mem, RecompFunc orig) {
+    const uint32_t sp = ctx.r[1], frame = sp - 32u;
+    mem.write32(frame, sp);
+    for (uint32_t k = 0; k < 16; k += 4) mem.write_f32(frame + 16u + k, 0.0f);
+    ctx.r[1] = frame;
+    ctx.r[4] = frame + 16u;
+    orig(ctx, mem);
+    ctx.r[1] = sp;
+}
+
+template <RecompFunc* Orig, uint32_t Addr>
+void hle_vec_arg_guard(PPCContext& ctx, WiiMemory& mem) {
+    if (guest_vec3_finite(mem, ctx.r[4])) {
+        (*Orig)(ctx, mem);
+        return;
+    }
+    static int warned = 0;
+    if (warned++ < 8)
+        std::printf("  [GUARD] 0x%08X non-finite vector (%g %g %g) -> zero (lr=0x%08X)\n", Addr, mem.read_f32(ctx.r[4]),
+                    mem.read_f32(ctx.r[4] + 4), mem.read_f32(ctx.r[4] + 8), ctx.lr);
+    call_with_zero_vec(ctx, mem, *Orig);
+}
+
+// AirDrag vertical coefficients divide by a parameter with no zero check (the sibling 0x800AFA18 has one)
+template <RecompFunc* Orig, uint32_t Addr>
+void hle_airdrag_guard(PPCContext& ctx, WiiMemory& mem) {
+    (*Orig)(ctx, mem);
+    if (std::isfinite(ctx.f[1])) return;
+    static int warned = 0;
+    if (warned++ < 8) std::printf("  [GUARD] AirDrag 0x%08X coef %g -> 0\n", Addr, ctx.f[1]);
+    ctx.f[1] = 0.0;
+    ctx.ps1[1] = 0.0f;
+}
+
+void hle_vi_get_tv_format(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = 1u;  // VI_PAL (matching RSVP8P PAL disc)
+    if (trace_enabled()) {
+        std::cout << "  [HLE] VIGetTvFormat() -> 1 (VI_PAL)\n";
+    }
+}
+
+void hle_vi_configure(PPCContext& ctx, WiiMemory&) {
+    if (trace_enabled()) std::cout << "  [HLE] VIConfigure(rmode=0x" << std::hex << ctx.r[3] << std::dec << ")\n";
+}
+
+void hle_vi_set_next_fb(PPCContext& ctx, WiiMemory&) {
+    if (trace_enabled()) std::cout << "  [HLE] VISetNextFrameBuffer(0x" << std::hex << ctx.r[3] << std::dec << ")\n";
+}
+
+void hle_vi_set_black(PPCContext&, WiiMemory&) {}
+void hle_vi_flush(PPCContext&, WiiMemory&) {}
+
+void hle_dvd_get_drive_status(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = 0u;  // DVD_STATE_END (ready)
+}
+
+void hle_construct_array(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t ptr = ctx.r[3];
+    const uint32_t ctor = ctx.r[4];
+    const uint32_t elem_size = ctx.r[6];
+    const uint32_t count = ctx.r[7];
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ctor) {
+            ctx.r[3] = ptr + i * elem_size;
+            ctx.r[4] = 1u;
+            swa_call(ctx, mem, ctor);
+        }
+    }
+    ctx.r[3] = ptr;
+}
+
+static void ensure_wpad_cbs(WiiMemory& mem) {
+    if (mem.read32(0x8080F050u) != 0u) return;
+    for (uint32_t ch = 0; ch < 4u; ++ch) {
+        const uint32_t cb = swa::swa_arena_alloc(mem, 4096u, 32u);
+        mem.zero_bytes(cb, 4096u);
+        mem.write32(cb + 2236u, ch == 0u ? 0u : 0xFFFFFFFFu);  // status
+        mem.write8(cb + 2241u, ch == 0u ? 1u : 253u);          // devType (FREESTYLE vs NOT_FOUND)
+        mem.write32(cb + 2268u, ch == 0u ? 1u : 0u);           // handshakeFinished
+        mem.write32(0x8080F050u + ch * 4u, cb);
+    }
+}
+
+void hle_wpad_init(PPCContext& ctx, WiiMemory& mem) {
+    ensure_wpad_cbs(mem);
+    ctx.r[3] = 0;
+    if (trace_enabled()) std::cout << "  [HLE] WPADInit()\n";
+}
+
+// WPADControl* (0x8046F9DC, speaker/DPD command): no Bluetooth stack, report success via callback
+void hle_wpad_control(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t chan = ctx.r[3];
+    const uint32_t cb = ctx.r[5];
+    const uint32_t result = chan == 0u ? 0u : 0xFFFFFFFFu;
+    if (trace_enabled()) {
+        std::cout << "  [HLE] WPADControl(chan=" << chan << ", cmd=" << ctx.r[4] << ")\n";
+    }
+    if (cb) {
+        ctx.r[3] = chan;
+        ctx.r[4] = result;
+        swa_call(ctx, mem, cb);
+    }
+    ctx.r[3] = result;
+}
+
+// KPADRead(chan, KPADStatus* bufs, u32 length) (0x8048084C): the Bluetooth stack is not emulated,
+// so the newest sample is synthesized from the keyboard (Wii Remote + Nunchuk on channel 0).
+void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t chan = ctx.r[3], buf = ctx.r[4], length = ctx.r[5];
+    if (chan != 0u || buf == 0u || length == 0u) {
+        ctx.r[3] = 0u;
+        return;
+    }
+    static uint32_t prev = 0;
+    static uint32_t frame = 0;
+    ++frame;
+    // SWA_INPUT_SCRIPT=start-end:hexbuttons,...: scripted presses (KPAD sample counter), for testing
+    static const std::vector<std::array<uint32_t, 3>> script = [] {
+        std::vector<std::array<uint32_t, 3>> v;
+        if (const char* e = std::getenv("SWA_INPUT_SCRIPT")) {
+            unsigned a = 0, b = 0, bits = 0;
+            int n = 0;
+            for (const char* p = e; *p && std::sscanf(p, "%u-%u:%x%n", &a, &b, &bits, &n) == 3; p += n) {
+                v.push_back({a, b, bits});
+                if (p[n] == ',') ++n;
+            }
+        }
+        return v;
+    }();
+    uint32_t hold = gxgl::wpad_buttons();
+    for (const auto& s : script)
+        if (frame >= s[0] && frame <= s[1]) hold |= s[2];
+    // SWA_INPUT_FILE: "hexbuttons [stickx sticky]" read continuously (remote control for testing)
+    static const char* input_file = std::getenv("SWA_INPUT_FILE");
+    static uint32_t file_hold = 0;
+    static float file_sx = 0, file_sy = 0, file_px = 0, file_py = 0;
+    static bool file_ptr = false;
+    if (input_file && frame % 4 == 0) {
+        if (FILE* f = std::fopen(input_file, "r")) {
+            unsigned bits = 0;
+            float fx = 0, fy = 0, fpx = 0, fpy = 0;
+            const int n = std::fscanf(f, "%x %f %f %f %f", &bits, &fx, &fy, &fpx, &fpy);
+            file_ptr = n >= 5;
+            file_px = fpx;
+            file_py = fpy;
+            std::fclose(f);
+            if (n >= 1) file_hold = bits & 0xFFFFu;
+            if (n >= 1) gxgl::set_remote_turbo((bits & 0x10000u) != 0);  // 1xxxx = fast-forward
+            file_sx = n >= 3 ? fx : 0.0f;
+            file_sy = n >= 3 ? fy : 0.0f;
+        }
+    }
+    hold |= file_hold;
+    float sx = 0, sy = 0;
+    gxgl::wpad_stick(sx, sy);
+    if (input_file && (file_sx != 0 || file_sy != 0)) {
+        sx = file_sx;
+        sy = file_sy;
+    }
+    const bool shake = gxgl::wpad_shake();
+
+    mem.zero_bytes(buf, 0x84u);
+    // Edges are computed once per video frame so every KPADRead of that frame sees the same press
+    static uint32_t edge_frame = ~0u, trig = 0, release = 0, frame_hold = 0;
+    const uint32_t vi_frame = mem.read32(0x8086F90Cu);  // __VIRetraceCount (r13 - 4212)
+    if (vi_frame != edge_frame) {
+        edge_frame = vi_frame;
+        trig = hold & ~prev;
+        release = prev & ~hold;
+        prev = hold;
+        frame_hold = hold;
+    }
+    mem.write32(buf + 0x00u, frame_hold);
+    mem.write32(buf + 0x04u, trig);
+    mem.write32(buf + 0x08u, release);
+    const float wobble = shake ? 3.0f * std::sin(float(frame) * 1.7f) : 0.0f;
+    mem.write_f32(buf + 0x0Cu, wobble);  // acc (g units, remote held level)
+    mem.write_f32(buf + 0x10u, -1.0f);
+    mem.write_f32(buf + 0x14u, 0.0f);
+    mem.write_f32(buf + 0x18u, shake ? 3.0f : 1.0f);  // acc_value
+    mem.write_f32(buf + 0x1Cu, shake ? 2.0f : 0.0f);  // acc_speed
+    // Pointer: only valid while aimed (mouse inside the window); otherwise the Wii Remote "points
+    // away" and menus are driven with the D-pad / stick, as on a real console.
+    float px = 0, py = 0;
+    bool aimed = false;
+    if (input_file && file_ptr) {
+        px = file_px;
+        py = file_py;
+        aimed = true;
+    } else {
+        aimed = gxgl::wpad_pointer(px, py);
+    }
+    if (!aimed) px = py = 2.0f;  // off screen
+    mem.write_f32(buf + 0x20u, px);  // pos
+    mem.write_f32(buf + 0x24u, py);
+    mem.write_f32(buf + 0x34u, 1.0f);   // horizon
+    mem.write_f32(buf + 0x48u, 1.0f);   // dist
+    mem.write_f32(buf + 0x54u, 1.0f);   // acc_vertical
+    mem.write8(buf + 0x5Cu, 1u);        // dev_type: WPAD_DEV_FREESTYLE (Nunchuk)
+    mem.write8(buf + 0x5Du, 0u);        // wpad_err: none
+    mem.write8(buf + 0x5Eu, aimed ? 2u : 0u);  // dpd_valid_fg
+    mem.write8(buf + 0x5Fu, 4u);        // data_format: WPAD_FMT_FREESTYLE_ACC
+    mem.write_f32(buf + 0x60u, sx);     // Nunchuk stick
+    mem.write_f32(buf + 0x64u, sy);
+    mem.write_f32(buf + 0x6Cu, -1.0f);  // Nunchuk acc
+    mem.write_f32(buf + 0x74u, 1.0f);
+    ctx.r[3] = 1u;
+}
+
+void hle_wpad_get_status(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = 3u;  // WPAD_STATE_ENABLED
+}
+
+void hle_wpad_probe(PPCContext& ctx, WiiMemory& mem) {
+    ensure_wpad_cbs(mem);
+    const uint32_t chan = ctx.r[3];
+    const uint32_t type_ptr = ctx.r[4];
+    if (chan == 0u) {
+        if (type_ptr) mem.write32(type_ptr, 1u);  // WPAD_DEV_FREESTYLE (Wiimote + Nunchuk)
+        ctx.r[3] = 0u;  // WPAD_ERR_NONE
+    } else {
+        if (type_ptr) mem.write32(type_ptr, 0xFDu);  // WPAD_DEV_NOT_FOUND
+        ctx.r[3] = 0xFFFFFFFFu;  // WPAD_ERR_NO_CONTROLLER
+    }
+}
+
+void hle_wpad_get_info_async(PPCContext& ctx, WiiMemory& mem) {
+    ensure_wpad_cbs(mem);
+    const uint32_t chan = ctx.r[3];
+    const uint32_t info = ctx.r[4];
+    const uint32_t cb = ctx.r[5];
+    if (chan == 0u) {
+        if (info) {
+            mem.zero_bytes(info, 24u);
+            mem.write32(info + 0u, 1u);   // dpd
+            mem.write32(info + 8u, 1u);   // attach (Nunchuk)
+            mem.write8(info + 20u, 4u);   // battery (full)
+            mem.write8(info + 21u, 1u);   // led (player 1)
+        }
+        if (cb) {
+            ctx.r[3] = chan;
+            ctx.r[4] = 0u;  // WPAD_ERR_NONE
+            swa_call(ctx, mem, cb);
+        }
+        ctx.r[3] = 0u;
+    } else {
+        if (cb) {
+            ctx.r[3] = chan;
+            ctx.r[4] = 0xFFFFFFFFu;
+            swa_call(ctx, mem, cb);
+        }
+        ctx.r[3] = 0xFFFFFFFFu;
+    }
+}
+
+void hle_gx_get_yscale_factor(PPCContext& ctx, WiiMemory&) {
+    const uint32_t efb = ctx.r[3] & 0xFFFFu;
+    const uint32_t xfb = ctx.r[4] & 0xFFFFu;
+    ctx.f[1] = (efb > 0 && xfb > 0) ? static_cast<double>(float(xfb) / float(efb)) : 1.0;
+}
+
+// __OSInitAudioSystem (0x803E6004): boots the DSP through its registers; no DSP is emulated
+void hle_os_init_audio_system(PPCContext&, WiiMemory&) {}
+
+void hle_ai_src_init(PPCContext&, WiiMemory&) {
+    if (trace_enabled()) std::cout << "  [HLE] __AI_SRC_INIT()\n";
+}
+
+void hle_dsp_check_mail_to(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = 0u;  // Ready to receive mail
+}
+
+void hle_dsp_check_mail_from(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = 1u;  // Mail available
+}
+
+void hle_dsp_read_mail_from(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = 0x8071FEEDu;  // DSP boot ready mail
+}
+
+void hle_dsp_send_mail_to(PPCContext&, WiiMemory&) {
+    // No-op
+}
+
+void hle_dsp_add_task(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t task = ctx.r[3];
+    if (task) {
+        mem.write32(task + 0u, 1u);  // DSP_TASK_STATE_RUN
+        const uint32_t init_cb = mem.read32(task + 40u);
+        if (init_cb) {
+            ctx.r[3] = task;
+            swa_call(ctx, mem, init_cb);
+        }
+    }
+    ctx.r[3] = task;
+    if (trace_enabled()) std::cout << "  [HLE] DSPAddTask(0x" << std::hex << task << std::dec << ")\n";
+}
+
+void hle_os_init_syscall(PPCContext&, WiiMemory&) {
+    std::cout << "  [HLE] __OSInitSystemCall / DBInit()\n";
+}
+
+void hle_os_report(PPCContext& ctx, WiiMemory& mem) {
+    const char* fmt = reinterpret_cast<const char*>(mem.translate(ctx.r[3]));
+    if (!fmt) {
+        std::cout << "  [OSReport] <null>\n";
+        return;
+    }
+    std::string out;
+    int arg_idx = 4;
+    auto next_arg = [&]() -> uint32_t {
+        return (arg_idx <= 10) ? ctx.r[arg_idx++] : 0u;
+    };
+    for (const char* p = fmt; *p; ++p) {
+        if (*p != '%') {
+            out.push_back(*p);
+            continue;
+        }
+        ++p;
+        while (*p == '0' || *p == '-' || (*p >= '1' && *p <= '9')) ++p;
+        if (*p == 'l') ++p;
+        if (*p == 's') {
+            const uint32_t ptr = next_arg();
+            const char* s = reinterpret_cast<const char*>(mem.translate(ptr));
+            out += s ? s : "<null>";
+        } else if (*p == 'd' || *p == 'i') {
+            out += std::to_string(static_cast<int32_t>(next_arg()));
+        } else if (*p == 'u') {
+            out += std::to_string(next_arg());
+        } else if (*p == 'x' || *p == 'X' || *p == 'p') {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%08x", next_arg());
+            out += buf;
+        } else if (*p == '%') {
+            out.push_back('%');
+        } else if (*p) {
+            out.push_back('%');
+            out.push_back(*p);
+        } else {
+            break;
+        }
+    }
+    std::cout << "  [OSReport] " << out;
+    if (trace_enabled()) std::cout << "    (from lr=0x" << std::hex << ctx.lr << std::dec << ")\n";
+    if (out.empty() || out.back() != '\n') std::cout << "\n";
+}
+}  // namespace
+
+void swa_init_low_memory(WiiMemory& mem) {
+    // Standard Wii OS low-memory globals (MEM1/MEM2 sizes, arenas, clocks)
+    mem.write32(0x80000028u, 0x01800000u);  // Physical MEM1 size (24 MB)
+    mem.write32(0x8000002Cu, 0x00000023u);  // Console type (Retail Wii)
+    mem.write32(0x80000030u, 0x80890000u);  // ArenaLo (after 64KB boot stack ending at 0x80884368)
+    mem.write32(0x80000034u, FST_VADDR);    // ArenaHi (FST sits above)
+    mem.write32(0x80000038u, FST_VADDR);    // FST location
+    mem.write32(0x8000003Cu, FST_MAX_SIZE); // FST max size
+    mem.write32(0x800000F0u, 0x01800000u);  // Simulated MEM1 size
+    mem.write32(0x800000F8u, 243000000u);   // Bus clock (243 MHz)
+    mem.write32(0x800000FCu, 729000000u);   // CPU clock (729 MHz)
+    mem.write32(0x80003100u, 0x80890000u);  // MEM1 ArenaLo
+    mem.write32(0x80003104u, FST_VADDR);    // MEM1 ArenaHi
+    mem.write32(0x80003118u, 0x04000000u);  // Physical MEM2 size (64 MB)
+    mem.write32(0x8000311Cu, 0x04000000u);  // Simulated MEM2 size
+    mem.write32(0x80003124u, 0x90000000u);  // MEM2 ArenaLo
+    mem.write32(0x80003120u, 0x93400000u);  // MEM2 end usable by PPC
+    mem.write32(0x80003128u, 0x933E0000u);  // MEM2 ArenaHi
+    mem.write32(0x80003130u, 0x933E0000u);  // IPC buffer lo
+    mem.write32(0x80003134u, 0x93400000u);  // IPC buffer hi
+    mem.write32(0x80003138u, 0x00000011u);  // Hollywood revision
+}
+
+void swa_set_dvd_fst(const DvdFst* fst) { g_dvd_fst = fst; }
+
+uint32_t swa_arena_alloc(WiiMemory& mem, uint32_t size, uint32_t align) {
+    uint32_t lo = mem.read32(0x80003100u);
+    lo = (lo + align - 1u) & ~(align - 1u);
+    mem.write32(0x80003100u, lo + size);
+    mem.write32(0x80000030u, lo + size);
+    return lo;
+}
+
+namespace {
+uint64_t get_tb_ticks() {
+    static const auto t0 = sched_clock();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(sched_clock() - t0).count();
+    // Wii bus clock / 4 = 243 MHz / 4 = 60.75 MHz (~16.46 ns per tick)
+    return static_cast<uint64_t>(ns) * 6075ULL / 100000ULL;
+}
+}  // namespace
+
+uint32_t swa_mftbl() {
+    return static_cast<uint32_t>(get_tb_ticks() & 0xFFFFFFFFULL);
+}
+
+uint32_t swa_mftbu() {
+    return static_cast<uint32_t>(get_tb_ticks() >> 32);
+}
+
+// Direct-indexed dispatch for MEM1 code (main.dol and the module loaded on the heap)
+constexpr uint32_t kFlatBase = 0x80000000u, kFlatSize = 0x01800000u;
+std::vector<RecompFunc>& flat_table() {
+    static std::vector<RecompFunc> flat(kFlatSize / 4u, nullptr);
+    return flat;
+}
+RecompFunc* const g_flat = flat_table().data();
+
+void swa_register_func(uint32_t vaddr, RecompFunc fn) {
+    dispatch_table()[vaddr] = fn;
+    if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) flat_table()[(vaddr - kFlatBase) >> 2] = fn;
+}
+
+void swa_register_sdk_hle() {
+    // Known libc/libm addresses from ProjectSWA_R.sel
+    swa_register_func(0x804226D0u, &hle_cosf);
+    swa_register_func(0x8042279Cu, &hle_sinf);
+    swa_register_func(0x80422894u, &hle_tanf);
+    swa_register_func(0x80422604u, &hle_acosf);
+    swa_register_func(0x8042267Cu, &hle_atan2f);
+    swa_register_func(0x804227C4u, &hle_fabsf);
+    swa_register_func(0x8042286Cu, &hle_sqrtf);
+    swa_register_func(0x804228BCu, &hle_hypotf);
+    swa_register_func(0x80422770u, &hle_powf);
+    swa_register_func(0x8041E70Cu, &hle_rand);
+    // Revolution OS / VI HLE stubs
+    g_lifted_os_init = dispatch_table().at(0x803E491Cu);
+    swa_register_func(0x803E491Cu, &hle_os_init);
+    swa_register_func(0x80430CE0u, &hle_os_init_syscall);
+    swa_register_func(0x803E6F44u, &hle_os_report);
+    swa_register_func(0x803FE710u, &hle_vi_get_tv_format);
+    swa_register_func(0x803FDA48u, &hle_vi_configure);
+    swa_register_func(0x803FE594u, &hle_vi_set_next_fb);
+    swa_register_func(0x803FE600u, &hle_vi_set_black);
+    swa_register_func(0x803FE480u, &hle_vi_flush);
+    swa_register_func(0x80480F88u, &hle_wpad_init);  // actually KPADInit
+    swa_register_func(0x8048084Cu, &hle_kpad_read);
+    swa_register_func(0x8046D844u, &hle_wpad_get_status);
+    swa_register_func(0x8046EB3Cu, &hle_wpad_probe);
+    swa_register_func(0x8046EE50u, &hle_wpad_get_info_async);
+    swa_register_func(0x8041177Cu, &hle_gx_get_yscale_factor);
+    swa_register_func(0x80402B18u, &hle_ai_src_init);
+    swa_register_func(0x803E6004u, &hle_os_init_audio_system);
+    swa_register_func(0x8040D2F4u, &hle_dsp_check_mail_to);
+    swa_register_func(0x8040D304u, &hle_dsp_check_mail_from);
+    swa_register_func(0x8040D314u, &hle_dsp_read_mail_from);
+    swa_register_func(0x8040D328u, &hle_dsp_send_mail_to);
+    swa_register_func(0x8040D404u, &hle_dsp_add_task);
+    swa_register_func(0x8043B010u, &hle_dvd_get_drive_status);
+    swa_register_func(0x80415E50u, &hle_construct_array);
+    swa_register_func(0x8046F9DCu, &hle_wpad_control);
+    if (std::getenv("SWA_NO_NAN_GUARD") == nullptr) {
+        g_lifted_castray = dispatch_table().at(0x805CCF7Cu);
+        swa_register_func(0x805CCF7Cu, &hle_castray_guard);
+        g_lifted_set_velocity = dispatch_table().at(0x800B00A0u);
+        swa_register_func(0x800B00A0u, &hle_vec_arg_guard<&g_lifted_set_velocity, 0x800B00A0u>);
+        g_lifted_proxy_set_velocity = dispatch_table().at(0x8015569Cu);
+        swa_register_func(0x8015569Cu, &hle_vec_arg_guard<&g_lifted_proxy_set_velocity, 0x8015569Cu>);
+        g_lifted_airdrag_up = dispatch_table().at(0x800AFAC8u);
+        swa_register_func(0x800AFAC8u, &hle_airdrag_guard<&g_lifted_airdrag_up, 0x800AFAC8u>);
+        g_lifted_airdrag_down = dispatch_table().at(0x800AFA60u);
+        swa_register_func(0x800AFA60u, &hle_airdrag_guard<&g_lifted_airdrag_down, 0x800AFA60u>);
+    }
+    sched_register_hle();
+    ax_register_hle(dispatch_table());
+}
+
+thread_local PPCContext* g_current_ctx = nullptr;
+thread_local WiiMemory* g_current_mem = nullptr;
+
+void swa_nan_hit(uint32_t pc, double value) {
+    // Reporting costs a lot (printf under a mutex) and the game produces benign NaN/inf every frame
+    static const bool enabled = std::getenv("SWA_NAN_LOG") != nullptr;
+    if (!enabled) return;
+    static std::mutex m;
+    static std::unordered_set<uint32_t> seen;
+    static int reported = 0;
+    std::lock_guard<std::mutex> lock(m);
+    // First NaNs of every frame are reported even at known sites (the origin may be an old site)
+    static unsigned long long frame = ~0ULL;
+    static int in_frame = 0;
+    const unsigned long long now = gx::frame_count();
+    if (now != frame) {
+        frame = now;
+        in_frame = 0;
+    }
+    // Sites hit in many distinct frames are chronic/benign (fog 0/0...): they must not use up the per-frame budget
+    static std::unordered_map<uint32_t, std::pair<unsigned long long, int>> site_frames;
+    auto& sf = site_frames[pc];
+    if (sf.first != now) {
+        sf.first = now;
+        ++sf.second;
+    }
+    if (sf.second > 8) return;
+    const bool fresh = seen.insert(pc).second;
+    if (reported >= 20000 || (!fresh && in_frame >= 64)) return;
+    ++in_frame;
+    ++reported;
+    const PPCContext* c = g_current_ctx;
+    std::printf("  [NaN] #%d frame %llu at 0x%08X (lr=0x%08X) value=%g\n", reported, gx::frame_count(), pc, c ? c->lr : 0u, value);
+    static int detailed = 0;
+    static std::unordered_map<uint32_t, int> site_details;
+    WiiMemory* m2 = g_current_mem;
+    if (detailed >= 3000 || !c || !m2 || site_details[pc]++ >= 3) return;
+    ++detailed;
+    std::printf("  [NaN-detail] chain:");
+    uint32_t sp = c->r[1];
+    for (int k = 0; k < 16 && m2->translate(sp, 8); ++k) {
+        const uint32_t prev = m2->read32(sp);
+        if (!m2->translate(prev + 4, 4) || prev <= sp) break;
+        std::printf(" %08X", m2->read32(prev + 4));
+        sp = prev;
+    }
+    std::printf("\n  [NaN-detail] r3..r12:");
+    for (int k = 3; k <= 12; ++k) std::printf(" %08X", c->r[k]);
+    std::printf("\n  [NaN-detail] f0..f13:");
+    for (int k = 0; k <= 13; ++k) std::printf(" %g|%g", c->f[k], double(c->ps1[k]));
+    std::printf("\n");
+    for (int k = 3; k <= 6; ++k)
+        if (c->r[k] >= 0x80000000u && m2->translate(c->r[k], 32)) {
+            std::printf("  [NaN-detail] *r%d:", k);
+            for (uint32_t w = 0; w < 32; w += 4) std::printf(" %g", m2->read_f32(c->r[k] + w));
+            std::printf("\n");
+        }
+}
+
+namespace {
+void swa_call_slow(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr);
+uint64_t g_total_calls = 0;
+// No debugging/tracing option set: guest calls go straight through the flat table
+const bool g_fast_dispatch = [] {
+    for (const char* v : {"SWA_TRACE", "SWA_TRACE_FUNCS", "SWA_WATCH", "SWA_CHECK_ABI", "SWA_MAX_CALLS"})
+        if (std::getenv(v)) return false;
+    return true;
+}();
+}  // namespace
+
+void swa_call(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
+    g_current_ctx = &ctx;
+    g_current_mem = &mem;
+    if (__builtin_expect(g_fast_dispatch, 1)) {
+        const uint32_t off = vaddr - kFlatBase;
+        RecompFunc fn = off < kFlatSize ? g_flat[off >> 2] : nullptr;
+        // _savegpr/_restgpr helpers keep their native fast path; unknown targets take the slow path
+        if (__builtin_expect(fn != nullptr && (vaddr - 0x80416444u) > (0x8041656Cu - 0x80416444u), 1)) {
+            if (__builtin_expect((++g_total_calls & 0x3FFu) == 0u, 0)) sched_poll(ctx, mem);
+            fn(ctx, mem);
+            return;
+        }
+    }
+    swa_call_slow(ctx, mem, vaddr);
+}
+
+namespace {
+void swa_call_slow(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
+    static thread_local std::vector<uint32_t> call_stack;
+    static std::unordered_set<uint32_t> logged_stubs;
+    uint64_t& total_calls = g_total_calls;
+    static const uint64_t max_calls = []() -> uint64_t {
+        const char* env = std::getenv("SWA_MAX_CALLS");
+        return env ? std::strtoull(env, nullptr, 10) : 0ULL;
+    }();
+
+    ++total_calls;
+    if ((total_calls & 0x3FFu) == 0u) sched_poll(ctx, mem);
+    if (max_calls && total_calls > max_calls) {
+        std::cout << "  [SWA_MAX_CALLS] reached " << max_calls << " at 0x" << std::hex << vaddr
+                  << " (r3=0x" << ctx.r[3] << ")\n" << std::dec;
+        throw std::runtime_error("SWA_MAX_CALLS reached");
+    }
+
+    // Fast-path CodeWarrior _savefpr/_restfpr/_savegpr/_restgpr_14..31 helpers
+    if (vaddr >= 0x80416444u && vaddr <= 0x8041656Cu && (vaddr & 3u) == 0u) {
+        if (vaddr <= 0x80416488u) {
+            uint32_t reg = 14u + (vaddr - 0x80416444u) / 4u;
+            for (uint32_t r = reg; r < 32u; ++r) {
+                mem.write_f64(ctx.r[11] - (32u - r) * 8u, ctx.f[r]);
+            }
+            return;
+        }
+        if (vaddr >= 0x80416490u && vaddr <= 0x804164D4u) {
+            uint32_t reg = 14u + (vaddr - 0x80416490u) / 4u;
+            for (uint32_t r = reg; r < 32u; ++r) {
+                ctx.f[r] = mem.read_f64(ctx.r[11] - (32u - r) * 8u);
+            }
+            return;
+        }
+        if (vaddr >= 0x804164DCu && vaddr <= 0x80416520u) {
+            uint32_t reg = 14u + (vaddr - 0x804164DCu) / 4u;
+            for (uint32_t r = reg; r < 32u; ++r) {
+                mem.write32(ctx.r[11] - (32u - r) * 4u, ctx.r[r]);
+            }
+            return;
+        }
+        if (vaddr >= 0x80416528u && vaddr <= 0x8041656Cu) {
+            uint32_t reg = 14u + (vaddr - 0x80416528u) / 4u;
+            for (uint32_t r = reg; r < 32u; ++r) {
+                ctx.r[r] = mem.read32(ctx.r[11] - (32u - r) * 4u);
+            }
+            return;
+        }
+    }
+
+    // SWA_TRACE_FUNCS=0x...,0x...: log arguments of selected functions
+    static const std::unordered_set<uint32_t> traced = [] {
+        std::unordered_set<uint32_t> set;
+        if (const char* e = std::getenv("SWA_TRACE_FUNCS")) {
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                set.insert(static_cast<uint32_t>(std::strtoul(p, &end, 0)));
+                p = (*end == ',') ? end + 1 : end;
+                if (end == p && *p) break;
+            }
+        }
+        return set;
+    }();
+    // SWA_TRACE_LIVE=1: only during the "trace_request" frame, with return values and pointed-to floats
+    static const char* trace_live_env = std::getenv("SWA_TRACE_LIVE");
+    static const bool trace_live = trace_live_env != nullptr;
+    static const bool trace_always = trace_live && trace_live_env[0] == '2';  // =2: first 40 calls, then one in 20000
+    static int trace_always_count = 0;
+    if (!traced.empty() && traced.count(vaddr) && trace_live) {
+        RecompFunc tf = nullptr;
+        if (vaddr - kFlatBase < kFlatSize) tf = flat_table()[(vaddr - kFlatBase) >> 2];
+        // =3: only calls whose pointed-to floats (r3..r6) contain a NaN, with the guest back chain
+        bool nan_arg = false;
+        if (trace_live_env[0] == '3') {
+            for (int k = 3; k <= 6 && !nan_arg; ++k)
+                if (ctx.r[k] >= 0x80000000u && mem.translate(ctx.r[k], 16))
+                    for (uint32_t w = 0; w < 16; w += 4) {
+                        const float v = mem.read_f32(ctx.r[k] + w);
+                        if (!std::isfinite(v)) nan_arg = true;
+                    }
+        }
+        static int nan_arg_count = 0;
+        if (nan_arg && nan_arg_count++ < 30) {
+            std::printf("  [nan-arg %08X] chain:", vaddr);
+            uint32_t sp = ctx.r[1];
+            for (int k = 0; k < 12 && mem.translate(sp, 8); ++k) {
+                const uint32_t prev = mem.read32(sp);
+                if (!mem.translate(prev + 4, 4) || prev <= sp) break;
+                std::printf(" %08X", mem.read32(prev + 4));
+                sp = prev;
+            }
+            std::printf("\n");
+        }
+        if (tf && (nan_arg ? nan_arg_count <= 30
+                           : trace_live_env[0] != '3' &&
+                                 (trace_always ? (++trace_always_count < 40 || trace_always_count % 20000 == 0)
+                                               : gx::live_trace_active()))) {
+            std::printf("  [fn %08X] lr=%08X r3=%08X r4=%08X r5=%08X r6=%08X r7=%08X f1=%g f2=%g f3=%g f4=%g", vaddr, ctx.lr,
+                        ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.r[7], ctx.f[1], ctx.f[2], ctx.f[3], ctx.f[4]);
+            for (int k = 3; k <= 6; ++k)
+                if (mem.translate(ctx.r[k], 16) && ctx.r[k] >= 0x80000000u)
+                    std::printf(" *r%d(%g %g %g %g)", k, mem.read_f32(ctx.r[k]), mem.read_f32(ctx.r[k] + 4),
+                                mem.read_f32(ctx.r[k] + 8), mem.read_f32(ctx.r[k] + 12));
+            std::printf("\n");
+            const uint32_t out3 = ctx.r[3];
+            tf(ctx, mem);
+            std::printf("  [ret %08X] r3=%08X f1=%g", vaddr, ctx.r[3], ctx.f[1]);
+            if (mem.translate(out3, 48) && out3 >= 0x80000000u) {
+                std::printf(" out*r3:");
+                for (int k = 0; k < 12; ++k) std::printf(" %.4g", mem.read_f32(out3 + uint32_t(k) * 4));
+            }
+            std::printf("\n");
+            return;
+        }
+    } else if (!traced.empty() && traced.count(vaddr)) {
+        std::printf("  [call 0x%08X] lr=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X f1=%g f2=%g f3=%g f4=%g f5=%g f6=%g\n",
+                    vaddr, ctx.lr, ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.f[1], ctx.f[2], ctx.f[3], ctx.f[4],
+                    ctx.f[5], ctx.f[6]);
+        if (mem.translate(ctx.r[3], 4)) {
+            const uint32_t vt = mem.read32(ctx.r[3]);
+            std::printf("      *r3=0x%08X", vt);
+            if (mem.translate(vt, 256)) std::printf(" vt[+28]=0x%08X vt[+72]=0x%08X vt[+208]=0x%08X", mem.read32(vt + 28),
+                                                    mem.read32(vt + 72), mem.read32(vt + 208));
+            std::printf("\n");
+        }
+        if (const char* str = reinterpret_cast<const char*>(mem.translate(ctx.r[3], 4)); str && str[0] >= 0x20 &&
+            str[0] < 0x7F) {
+            std::printf("      r3 -> \"%.80s\"\n", str);
+        }
+    }
+
+    RecompFunc fn = nullptr;
+    if (vaddr - kFlatBase < kFlatSize) {
+        fn = flat_table()[(vaddr - kFlatBase) >> 2];
+    } else if (auto it = dispatch_table().find(vaddr); it != dispatch_table().end()) {
+        fn = it->second;
+    }
+    // SWA_CHECK_ABI=1: report functions that return with a callee-saved register (r1, r14-r31) changed
+    static const bool check_abi = std::getenv("SWA_CHECK_ABI") != nullptr;
+    // SWA_WATCH=0xADDR: report the (innermost) function after which the word at ADDR changed
+    static const uint32_t watch = env_u32("SWA_WATCH", 0u);
+    static uint32_t watch_last = 0;
+    if (fn && watch && !check_abi) {
+        fn(ctx, mem);
+        if (mem.translate(watch, 4)) {
+            const uint32_t now = mem.read32(watch);
+            if (now != watch_last) {
+                std::printf("  [WATCH] 0x%08X: 0x%08X -> 0x%08X after 0x%08X (r3=0x%08X)\n", watch, watch_last, now, vaddr,
+                            ctx.r[3]);
+                watch_last = now;
+            }
+        }
+        return;
+    }
+    if (fn && check_abi && !(vaddr >= 0x80416444u && vaddr <= 0x8041656Cu)) {
+        std::array<uint32_t, 19> saved;
+        saved[0] = ctx.r[1];
+        for (int i = 14; i < 32; ++i) saved[size_t(i - 13)] = ctx.r[size_t(i)];
+        try {
+            fn(ctx, mem);
+        } catch (...) {
+            std::cerr << "  [Backtrace] at 0x" << std::hex << vaddr << " (lr=0x" << ctx.lr << ", r1=0x" << ctx.r[1]
+                      << ", r3=0x" << ctx.r[3] << ", r12=0x" << ctx.r[12] << ", r30=0x" << ctx.r[30] << ", r31=0x"
+                      << ctx.r[31] << ")\n" << std::dec;
+            throw;
+        }
+        static std::unordered_set<uint32_t> reported;
+        bool bad = ctx.r[1] != saved[0];
+        for (int i = 14; i < 32 && !bad; ++i) bad = ctx.r[size_t(i)] != saved[size_t(i - 13)];
+        if (bad && reported.insert(vaddr).second) {
+            std::printf("  [ABI] 0x%08X (lr=0x%08X) clobbered:", vaddr, ctx.lr);
+            if (ctx.r[1] != saved[0]) std::printf(" r1 %08X->%08X", saved[0], ctx.r[1]);
+            for (int i = 14; i < 32; ++i)
+                if (ctx.r[size_t(i)] != saved[size_t(i - 13)]) std::printf(" r%d %08X->%08X", i, saved[size_t(i - 13)], ctx.r[size_t(i)]);
+            std::printf("\n");
+        }
+        return;
+    }
+    if (fn && !trace_enabled()) {
+        try {
+            fn(ctx, mem);
+        } catch (...) {
+            std::cerr << "  [Backtrace] at 0x" << std::hex << vaddr << " (lr=0x" << ctx.lr << ", r1=0x" << ctx.r[1]
+                      << ", r3=0x" << ctx.r[3] << ", r12=0x" << ctx.r[12] << ", r30=0x" << ctx.r[30] << ", r31=0x"
+                      << ctx.r[31] << ")\n" << std::dec;
+            throw;
+        }
+        return;
+    }
+    if (fn) {
+        static const uint32_t trace_lo = env_u32("SWA_TRACE_LO", 0x80026860u);
+        static const uint32_t trace_hi = env_u32("SWA_TRACE_HI", 0x80028000u);
+        if (trace_enabled() && vaddr == 0x803ED7C8u) {
+            std::cout << "  [OSCreateThread] thread=0x" << std::hex << ctx.r[3] << " entry=0x" << ctx.r[4]
+                      << " arg=0x" << ctx.r[5] << " stack=0x" << ctx.r[6] << " size=0x" << ctx.r[7]
+                      << std::dec << " prio=" << ctx.r[8] << "\n";
+        }
+        if (trace_enabled() && vaddr >= trace_lo && vaddr <= trace_hi) {
+            std::cout << std::string(call_stack.size() * 2, ' ') << "-> call 0x" << std::hex << vaddr
+                      << " (r3=0x" << ctx.r[3] << ")\n" << std::dec;
+        }
+        call_stack.push_back(vaddr);
+        const uint32_t saved_r1 = ctx.r[1];
+        try {
+            fn(ctx, mem);
+        } catch (...) {
+            std::cerr << "  [Backtrace] at 0x" << std::hex << vaddr << " (lr=0x" << ctx.lr
+                      << ", r1=0x" << ctx.r[1] << ", r31=0x" << ctx.r[31] << ")\n" << std::dec;
+            call_stack.pop_back();
+            throw;
+        }
+        if (trace_enabled() && ctx.r[1] != saved_r1 && !(vaddr >= 0x80416444u && vaddr <= 0x8041656Cu)) {
+            std::cout << "  [STACK MISMATCH] 0x" << std::hex << vaddr << " changed r1: 0x"
+                      << saved_r1 << " -> 0x" << ctx.r[1] << std::dec << "\n";
+        }
+        call_stack.pop_back();
+        return;
+    }
+    if (rso_try_register(mem, vaddr)) {
+        swa_call(ctx, mem, vaddr);
+        return;
+    }
+    const bool first_miss = logged_stubs.insert(vaddr).second;
+    if (first_miss) {
+        // Picked up by tools/ppc_lifter.py on the next lift
+        const char* path = std::getenv("SWA_MISSING_LOG");
+        std::ofstream(path ? path : "analysis/runtime_missing.txt", std::ios::app)
+            << std::hex << "0x" << vaddr << "\n";
+    }
+    if (trace_enabled() || first_miss) {
+        std::cout << "  [HLE stub] unimplemented call to 0x" << std::hex << std::setw(8)
+                  << std::setfill('0') << vaddr << " (r3=0x" << ctx.r[3] << ", lr=0x" << ctx.lr << ")\n"
+                  << std::dec;
+    }
+}
+}  // namespace
+
+}  // namespace swa

@@ -1,0 +1,82 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace swa {
+class WiiMemory;
+}
+
+namespace swa::gxgl {
+
+constexpr int kEfbWidth = 640;
+constexpr int kEfbHeight = 528;
+
+/// One transformed vertex: position already in GL clip space (GX viewport folded in).
+struct Vertex {
+    float pos[4];
+    float col0[4];
+    float col1[4];
+    float tc[8][3];
+};
+
+struct TexBinding {
+    bool used = false;
+    uint32_t mode0 = 0;  // BP TX_SETMODE0
+    uint32_t image0 = 0;  // BP TX_SETIMAGE0 (size/format)
+    uint32_t image3 = 0;  // BP TX_SETIMAGE3 (address >> 5)
+    uint32_t tlut = 0;    // BP TX_SETTLUT
+};
+
+/// Everything the uber-shader and fixed-function state need for one draw.
+struct DrawState {
+    int num_stages = 1;
+    std::array<std::array<uint32_t, 4>, 16> stages{};  // color env, alpha env, order, ksel
+    std::array<std::array<float, 4>, 4> regs{};         // PREV, C0, C1, C2
+    std::array<std::array<float, 4>, 4> konst{};
+    std::array<std::array<uint32_t, 4>, 4> swap{};
+    uint32_t alpha_compare = 0;  // BP 0xF3
+    uint32_t blend = 0;          // BP 0x41
+    uint32_t zmode = 0;          // BP 0x40
+    int scissor[4] = {0, 0, kEfbWidth, kEfbHeight};  // x0, y0, x1, y1 in EFB pixels
+    std::array<TexBinding, 8> tex{};
+};
+
+bool init();
+/// Releases the GL context from the calling thread so another thread can render.
+void release_context();
+bool available();
+
+/// GX primitives are converted to triangles by the caller.
+void draw_triangles(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>& verts);
+
+/// TMEM palette storage (LOADTLUT): byte offset -> big-endian 16-bit entries.
+void load_tlut(WiiMemory& mem, uint32_t src_addr, uint32_t tmem_offset, uint32_t bytes);
+
+struct CopyParams {
+    int src_x, src_y, width, height;
+    uint32_t dest_addr;
+    bool to_xfb;
+    bool clear;
+    bool half_scale;
+    uint32_t clear_ar, clear_gb, clear_z;
+    bool color_update, alpha_update, z_update;
+};
+void efb_copy(WiiMemory& mem, const CopyParams& cp);
+
+/// Pumps window events; returns false once the window was closed.
+bool pump_events();
+
+/// Keyboard-driven controller state (bit layout of WPAD buttons).
+uint32_t wpad_buttons();
+void wpad_stick(float& x, float& y);
+/// True while the "shake the Wii Remote" key (M) or R3 is held.
+bool wpad_shake();
+/// Fast-forward factor: 4 while Tab (keyboard) or Back/View (gamepad) is held, else 1.
+int turbo_speed();
+void set_remote_turbo(bool on);
+/// Wii Remote pointer from the mouse, in KPAD coordinates ([-1,1], y down).
+bool wpad_pointer(float& x, float& y);
+
+}  // namespace swa::gxgl
