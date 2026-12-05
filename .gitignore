@@ -22,3 +22,4 @@ crash_log.txt
 swa_profile.txt
 trace_request
 dump_request
+*.log

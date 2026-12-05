@@ -40,13 +40,13 @@ Laid out like Sonic Unleashed HD (Xbox 360), translated to the Wii Remote + Nunc
 |---|---|---|
 | Left stick | Move | Nunchuk stick |
 | A | Jump | A |
-| A again in the air | Homing attack | short Wii Remote shake |
+| A again in the air | Homing attack (Sonic) / double jump (Werehog, detected from its stage HUD) | short Wii Remote shake / A |
 | LT | Boost | Wii Remote shake |
 | B | Slide, drift (while turning), stomp (in the air) | Nunchuk Z |
-| LB / RB | Quick step left / right | B + Nunchuk stick flicked left / right |
+| LB / RB | Sonic: quick step left / right. Werehog: guard / grab | B + Nunchuk stick flicked left / right; Werehog: Z / B |
 | X | Werehog punch (also homing / boost like on Wii) | Wii Remote shake |
 | Y | Werehog punch (other arm) | Nunchuk shake |
-| RT | Werehog grab | B |
+| RT | Sonic: B. Werehog: hold to dash (on all fours) | B / Nunchuk stick tapped twice |
 | R3 | C | Nunchuk C |
 | L3 | 1 | 1 |
 | Start | Pause | + |
@@ -61,6 +61,7 @@ Keyboard: arrows/WASD move, Space jump, M shake Wii Remote, N shake Nunchuk, Z/L
 - `SWA_NAN_LOG=1`: logs NaN/inf values produced by floating-point code
 - `SWA_SHOW_FPS=1`: prints the frame rate every second
 - `SWA_GX_SYNC=1`: decodes GX commands on the game threads instead of the dedicated GX thread
+- `SWA_CULL=1` (+ `SWA_CULL_FLIP=1`): experimental back-face culling (rendering diagnosis)
 - `SWA_FPS30=1`: keeps the original 30 FPS gameplay (by default the game is forced to 60 Hz / 60 FPS)
 - `SWA_NO_NAN_GUARD=1`: disables the guards against non-finite physics values
 - `SWA_TRACE_FUNCS=0x...` + `SWA_TRACE_LIVE=1|2|3`: traces the arguments of guest functions

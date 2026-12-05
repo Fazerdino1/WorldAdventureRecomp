@@ -29,6 +29,17 @@ inline float f64_to_f32(double d) {
         const uint64_t u = std::bit_cast<uint64_t>(d);
         return std::bit_cast<float>(uint32_t(u >> 63 << 31) | 0x7F800000u | uint32_t((u >> 29) & 0x7FFFFFu));
     }
+    // Single-denormal range: converted exactly (round to nearest even) like stfs on Broadway. The host runs
+    // with FTZ (NI mode emulation) and float(d) would give 0, zeroing small integers copied with lfs/stfs.
+    const uint64_t u = std::bit_cast<uint64_t>(d);
+    if (const int e = int((u >> 52) & 0x7FF); e >= 874 && e < 897) {
+        const uint64_t m = (u & 0xFFFFFFFFFFFFFull) | (1ull << 52);
+        const int r = 926 - e;
+        uint64_t q = m >> r;
+        const uint64_t rem = m & ((1ull << r) - 1), half = 1ull << (r - 1);
+        if (rem > half || (rem == half && (q & 1))) ++q;
+        return std::bit_cast<float>(uint32_t(u >> 63 << 31) | uint32_t(q));
+    }
     return float(d);
 }
 

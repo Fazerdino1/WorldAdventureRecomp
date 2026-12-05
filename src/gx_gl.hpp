@@ -39,6 +39,7 @@ struct DrawState {
     uint32_t alpha_compare = 0;  // BP 0xF3
     uint32_t blend = 0;          // BP 0x41
     uint32_t zmode = 0;          // BP 0x40
+    uint32_t cull = 0;           // BP 0x00 GENMODE bits 14-15: 0 none, 1 back, 2 front, 3 all
     int scissor[4] = {0, 0, kEfbWidth, kEfbHeight};  // x0, y0, x1, y1 in EFB pixels
     std::array<TexBinding, 8> tex{};
 };
@@ -80,6 +81,8 @@ bool wpad_nunchuk_shake();
 /// Fast-forward factor: 4 while Tab (keyboard) or Back/View (gamepad) is held, else 1.
 int turbo_speed();
 void set_remote_turbo(bool on);
+/// Werehog stage loaded (its HUD cockpit_evil was read): A in the air stays a plain A (double jump).
+void set_werehog(bool on);
 /// Wii Remote pointer from the mouse, in KPAD coordinates ([-1,1], y down).
 bool wpad_pointer(float& x, float& y);
 

@@ -1,5 +1,6 @@
 #include "ios_hle.hpp"
 
+#include "gx_gl.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
 
@@ -166,6 +167,10 @@ private:
     }
     std::ifstream& open(const std::string& path) {
         if (path != cached_path_) {
+            // The stage HUD tells which character is played (gamepad A means double jump for the Werehog)
+            if (path.find("/cockpit_evil.") != std::string::npos) gxgl::set_werehog(true);
+            else if (path.find("/cockpit_sonic.") != std::string::npos || path.find("/cockpit_ssonic.") != std::string::npos)
+                gxgl::set_werehog(false);
             cached_.close();
             cached_.open(path, std::ios::binary);
             cached_path_ = path;

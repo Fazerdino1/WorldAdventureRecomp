@@ -159,6 +159,11 @@ int main(int argc, char** argv) {
         assert(rso.applied_external == rso.external_relocs);
         assert(fst.entry_count() == 5480);
         // Verify GQR paired-single quantization (u16 with scale 1/256 -> ld_type=5, ld_scale=8)
+        // lfs/stfs must copy single denormals bit for bit (small integers stored in float fields), even with FTZ on
+        for (const uint32_t bits : {0x00000001u, 0x00000005u, 0x007FFFFFu, 0x80000003u, 0x00400000u}) {
+            const float back = swa::f64_to_f32(swa::f32_to_f64(std::bit_cast<float>(bits)));
+            assert(std::bit_cast<uint32_t>(back) == bits);
+        }
         const uint32_t gqr_u16_div256 = (8u << 24) | (5u << 16) | (8u << 8) | 5u;
         mem.write_psq(TEST_BUF1, gqr_u16_div256, 0, 2.5f);
         mem.write_psq(TEST_BUF1, gqr_u16_div256, 1, 4.0f);

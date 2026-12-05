@@ -304,6 +304,9 @@ struct RawVertex {
     float tc[8][2];
 };
 
+// Set by decode_vertex when the position index is all ones: the hardware drops that vertex (as Dolphin does)
+bool g_skip_vertex = false;
+
 const uint8_t* attr_ptr(WiiMemory& mem, int attr, const uint8_t*& p, uint32_t mode, uint32_t size, int sub = 0) {
     if (mode == 1) {
         const uint8_t* r = p;
@@ -312,6 +315,7 @@ const uint8_t* attr_ptr(WiiMemory& mem, int attr, const uint8_t*& p, uint32_t mo
     }
     const uint32_t idx = mode == 2 ? p[0] : be16(p);
     p += mode == 2 ? 1 : 2;
+    if (attr == kPos && idx == (mode == 2 ? 0xFFu : 0xFFFFu)) g_skip_vertex = true;
     const int array = attr == kPos ? 0 : attr == kNrm ? 1 : attr == kCol0 ? 2 : attr == kCol1 ? 3 : 4 + (attr - kTex0);
     const uint32_t base = to_virtual(g_cp[0xA0 + array]);
     const uint32_t stride = g_cp[0xB0 + array] & 0xFF;
@@ -563,6 +567,7 @@ gxgl::DrawState draw_state() {
     st.alpha_compare = g_bp[0xF3];
     st.blend = g_bp[0x41];
     st.zmode = g_bp[0x40];
+    st.cull = (g_bp[0x00] >> 14) & 3;
     const int xoff = int(g_bp[0x59] & 0x3FF) * 2, yoff = int((g_bp[0x59] >> 10) & 0x3FF) * 2;
     st.scissor[0] = int((g_bp[0x20] >> 12) & 0x7FF) - xoff;
     st.scissor[1] = int(g_bp[0x20] & 0x7FF) - yoff;
@@ -592,7 +597,13 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
     // reused across draws: no allocation per primitive
     static std::vector<gxgl::Vertex> in, tris;
     in.resize(count);
-    for (uint32_t i = 0; i < count; ++i) in[i] = transform(decode_vertex(mem, vat, p));
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        g_skip_vertex = false;
+        const gxgl::Vertex v = transform(decode_vertex(mem, vat, p));
+        if (!g_skip_vertex) in[kept++] = v;
+    }
+    count = kept;
     tris.clear();
     const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) {
         tris.push_back(in[a]);
@@ -719,6 +730,7 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
             const uint32_t src = to_virtual(g_cp[0xA0 + array]) + index * (g_cp[0xB0 + array] & 0xFF);
             for (uint32_t k = 0; k < size; ++k) {
                 if (const uint8_t* d = mem.translate(src + k * 4, 4)) xf_write(addr + k, be32(d));
+                else log_once(0x20000u | (src >> 16), "XF indexed load from an unmapped address, page");
             }
             if (g_frames == g_trace_live_frame) std::printf("  [cmd d%d] XFIDX %02X idx %u addr %03X x%u src %08X first %.4g\n", depth, cmd, index, addr, size, src, xf_float(addr));
             i += 5;
@@ -838,7 +850,10 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
     const size_t at = g_stage.size();
     g_stage.resize(at + size);
     for (uint32_t k = 0; k < size; ++k) g_stage[at + k] = uint8_t(value >> ((size - 1 - k) * 8));
-    if (g_stage.size() >= kStageKick) kick(mem);
+    // SWA_GX_EAGER=1 (with SWA_GX_SYNC=1): decode right after every write, so indexed matrix loads read
+    // guest memory as soon as the command is issued (diagnosis of late palette reads)
+    static const bool eager = std::getenv("SWA_GX_EAGER") != nullptr;
+    if (eager || g_stage.size() >= kStageKick) kick(mem);
 }
 
 }  // namespace

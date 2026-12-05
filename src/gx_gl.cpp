@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <atomic>
 #include <iostream>
 #include <map>
 #include <thread>
@@ -67,6 +68,7 @@ void* g_pad = nullptr;
     X(PFNGLENABLEPROC, Enable) X(PFNGLDISABLEPROC, Disable) X(PFNGLVIEWPORTPROC, Viewport)            \
     X(PFNGLSCISSORPROC, Scissor) X(PFNGLBLENDFUNCPROC, BlendFunc)                                     \
     X(PFNGLBLENDEQUATIONPROC, BlendEquation) X(PFNGLDEPTHFUNCPROC, DepthFunc)                         \
+    X(PFNGLCULLFACEPROC, CullFace) X(PFNGLFRONTFACEPROC, FrontFace)                                   \
     X(PFNGLDEPTHMASKPROC, DepthMask) X(PFNGLCOLORMASKPROC, ColorMask)                                 \
     X(PFNGLGENTEXTURESPROC, GenTextures) X(PFNGLDELETETEXTURESPROC, DeleteTextures)                   \
     X(PFNGLBINDTEXTUREPROC, BindTexture) X(PFNGLTEXIMAGE2DPROC, TexImage2D)                           \
@@ -732,7 +734,7 @@ bool same_tex(const TexBinding& a, const TexBinding& b) {
 }
 
 bool same_state(const DrawState& a, const DrawState& b) {
-    if (a.num_stages != b.num_stages || a.alpha_compare != b.alpha_compare || a.blend != b.blend || a.zmode != b.zmode ||
+    if (a.num_stages != b.num_stages || a.alpha_compare != b.alpha_compare || a.blend != b.blend || a.zmode != b.zmode || a.cull != b.cull ||
         a.stages != b.stages || a.regs != b.regs || a.konst != b.konst || a.swap != b.swap)
         return false;
     for (int i = 0; i < 4; ++i)
@@ -791,6 +793,19 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         }
     }
     gl.ActiveTexture(GL_TEXTURE0);
+
+    // Culling (GENMODE): the models rely on it, e.g. mirrored limbs (negative scale) flip the cull mode.
+    // Experimental (broke every scene in both orientations): off unless SWA_CULL=1, SWA_CULL_FLIP=1 swaps faces.
+    static const bool no_cull = std::getenv("SWA_CULL") == nullptr;
+    static const bool cull_flip = std::getenv("SWA_CULL_FLIP") != nullptr;
+    if (st.cull == 3 && !no_cull) return;  // GX_CULL_ALL: nothing is drawn
+    if (st.cull == 0 || no_cull) {
+        gl.Disable(GL_CULL_FACE);
+    } else {
+        gl.Enable(GL_CULL_FACE);
+        gl.FrontFace(cull_flip ? GL_CCW : GL_CW);
+        gl.CullFace(st.cull == 1 ? GL_BACK : GL_FRONT);
+    }
 
     // PE state
     const uint32_t b = st.blend;
@@ -928,6 +943,27 @@ bool pump_events() {
 // Derived from the gamepad by wpad_buttons() (called first by every KPADRead)
 bool g_pad_shake = false, g_pad_nunchuk_shake = false;
 float g_pad_stick_x = 0.0f;  // quick step override of the Nunchuk stick (0 = none)
+bool g_pad_stick_set = false;  // Werehog dash override of the whole stick
+float g_pad_stick_ox = 0.0f, g_pad_stick_oy = 0.0f;
+std::atomic<bool> g_werehog{false};
+
+void set_werehog(bool on) {
+    if (g_werehog.exchange(on) != on) std::cout << "[Input] " << (on ? "Werehog" : "Sonic") << " controls\n";
+}
+
+// Gamepad left stick as a Nunchuk stick. It stays inside the unit circle (the Werehog blends its
+// animations by stick magnitude): radial dead zone, rescaled so the output still starts at 0, clamped to length 1.
+static void pad_stick(float& x, float& y) {
+    const float ax = sdl.GameControllerGetAxis(g_pad, 0) / 32767.0f, ay = -sdl.GameControllerGetAxis(g_pad, 1) / 32767.0f;
+    const float len = std::sqrt(ax * ax + ay * ay);
+    constexpr float kDead = 0.15f;
+    x = y = 0.0f;
+    if (len > kDead) {
+        const float mag = std::min(1.0f, (len - kDead) / (1.0f - kDead));
+        x = ax / len * mag;
+        y = ay / len * mag;
+    }
+}
 
 uint32_t wpad_buttons() {
     if (!g_ready) return 0;
@@ -962,11 +998,13 @@ uint32_t wpad_buttons() {
         buttons |= 0x0800;  // left click -> A
     g_pad_shake = g_pad_nunchuk_shake = false;
     g_pad_stick_x = 0.0f;
+    g_pad_stick_set = false;
     if (g_pad) {
         // Sonic Unleashed HD (Xbox 360) layout translated to the Wii Remote + Nunchuk controls:
         //   A jump, A again in the air homing attack (Wii: shake), LT boost (Wii: shake on the ground),
         //   B slide / drift / stomp (Wii: Z), LB/RB quick step (Wii: B + Nunchuk stick left/right),
         //   X / Y Werehog punches (Wii: shake Wii Remote / Nunchuk), RT Wii B (Werehog grab).
+        // Werehog (as in HD): RT held dash (Wii: stick tapped twice), LB guard (Z), RB grab (B).
         using clk = std::chrono::steady_clock;
         const clk::time_point now = clk::now();
         const auto btn = [](int b) { return sdl.GameControllerGetButton(g_pad, b) != 0; };
@@ -981,13 +1019,15 @@ uint32_t wpad_buttons() {
         };
         for (const Map& m : kPad)
             if (btn(m.scancode)) buttons |= m.bit;
-        if (sdl.GameControllerGetAxis(g_pad, 5) > 16000) buttons |= 0x0400;  // RT -> B
+        const bool rt = sdl.GameControllerGetAxis(g_pad, 5) > 16000;
+        if (rt && !g_werehog) buttons |= 0x0400;  // RT -> B
 
         // Homing attack: a second A press within a jump's duration is made a short Wii Remote shake
+        // (not for the Werehog: there it is the double jump, and a shake would punch)
         static bool a_prev = false;
         static clk::time_point last_a{}, homing_until{};
         const bool a = btn(0);
-        if (a && !a_prev) {
+        if (a && !a_prev && !g_werehog) {
             if (now - last_a < std::chrono::milliseconds(1100)) homing_until = now + std::chrono::milliseconds(120);
             last_a = now;
         }
@@ -998,7 +1038,10 @@ uint32_t wpad_buttons() {
         static clk::time_point step_until{};
         static float step_dir = 0.0f;
         const bool lb = btn(9), rb = btn(10);
-        if ((lb && !lb_prev) || (rb && !rb_prev)) {
+        if (g_werehog) {
+            if (lb) buttons |= 0x2000;  // guard
+            if (rb) buttons |= 0x0400;  // grab
+        } else if ((lb && !lb_prev) || (rb && !rb_prev)) {
             step_dir = (lb && !lb_prev) ? -1.0f : 1.0f;
             step_until = now + std::chrono::milliseconds(150);
         }
@@ -1008,6 +1051,30 @@ uint32_t wpad_buttons() {
             buttons |= 0x0400;
             g_pad_stick_x = step_dir;
         }
+
+        // Werehog dash: the Wii wants the stick tapped twice in one direction, so RT plays
+        // neutral / push / neutral (50 ms each) and then holds the stick fully in that direction.
+        static bool rt_prev = false;
+        static clk::time_point dash_start{};
+        static float dash_x = 0.0f, dash_y = 1.0f;
+        if (g_werehog && rt) {
+            float sx, sy;
+            pad_stick(sx, sy);
+            if (const float len = std::sqrt(sx * sx + sy * sy); len > 0.3f) {
+                dash_x = sx / len;
+                dash_y = sy / len;
+            } else if (!rt_prev) {
+                dash_x = 0.0f;  // stick centered: dash forward
+                dash_y = 1.0f;
+            }
+            if (!rt_prev) dash_start = now;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - dash_start).count();
+            const bool push = ms >= 150 || (ms >= 50 && ms < 100);
+            g_pad_stick_set = true;
+            g_pad_stick_ox = push ? dash_x : 0.0f;
+            g_pad_stick_oy = push ? dash_y : 0.0f;
+        }
+        rt_prev = rt;
 
         g_pad_shake = now < homing_until || sdl.GameControllerGetAxis(g_pad, 4) > 16000 || btn(2);  // homing, LT, X
         g_pad_nunchuk_shake = btn(3);                                                            // Y
@@ -1067,17 +1134,17 @@ void wpad_stick(float& x, float& y) {
         y *= 0.70710678f;
     }
     if (g_pad) {
-        // A Nunchuk stick stays inside the unit circle (the Werehog blends its animations by stick
-        // magnitude): radial dead zone, rescaled so the output still starts at 0, clamped to length 1.
-        const float ax = sdl.GameControllerGetAxis(g_pad, 0) / 32767.0f, ay = -sdl.GameControllerGetAxis(g_pad, 1) / 32767.0f;
-        const float len = std::sqrt(ax * ax + ay * ay);
-        constexpr float kDead = 0.15f;
-        if (len > kDead) {
-            const float mag = std::min(1.0f, (len - kDead) / (1.0f - kDead));
-            x = ax / len * mag;
-            y = ay / len * mag;
+        float px, py;
+        pad_stick(px, py);
+        if (px != 0.0f || py != 0.0f) {
+            x = px;
+            y = py;
         }
         if (g_pad_stick_x != 0.0f) x = g_pad_stick_x;
+        if (g_pad_stick_set) {
+            x = g_pad_stick_ox;
+            y = g_pad_stick_oy;
+        }
     }
 }
 
