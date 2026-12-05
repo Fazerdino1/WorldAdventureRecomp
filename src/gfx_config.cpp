@@ -24,6 +24,9 @@ const char* const kNearClip[] = {"Depth Clamp", "Clip"};
 const char* const kAniso[] = {"Off", "2x", "4x", "8x", "16x"};
 const char* const kTonemap[] = {"Off", "ACES"};
 const char* const kMsaa[] = {"Off", "2x", "4x", "8x"};
+const char* const kAspect[] = {"4:3", "16:9", "Fill Window"};
+const char* const kDisplayMode[] = {"Windowed", "Fullscreen"};
+const char* const kSkipCutscenes[] = {"Default", "Always Allow", "Auto Skip"};
 
 const std::vector<OptionDesc> kOptions = {
     {"fog", "Fog", "Distance fog drawn by the game.", kTabGx, &GfxConfig::fog, 0, 1, 1, kOnOff, nullptr},
@@ -39,6 +42,10 @@ const std::vector<OptionDesc> kOptions = {
      &GfxConfig::near_clip, 0, 1, 1, kNearClip, nullptr},
     {"efb_scale", "Internal Resolution", "Rendering resolution as a multiple of the Wii's 640x528.", kTabHd,
      &GfxConfig::efb_scale, 1, 6, 1, nullptr, "%dx"},
+    {"aspect_ratio", "Aspect Ratio", "16:9 uses native Wii widescreen (restart after 4:3 <-> 16:9 for full 3D FOV).", kTabHd,
+     &GfxConfig::aspect_ratio, 0, 2, 1, kAspect, nullptr},
+    {"fullscreen", "Display Mode", "Borderless fullscreen mode (shortcut: F11 or Alt+Enter).", kTabHd,
+     &GfxConfig::fullscreen, 0, 1, 1, kDisplayMode, nullptr},
     {"msaa", "MSAA", "Multisample anti-aliasing of the rendered geometry.", kTabHd, &GfxConfig::msaa, 0, 3, 1, kMsaa,
      nullptr},
     {"anisotropy", "Anisotropic Filtering", "Sharper textures at grazing angles.", kTabHd, &GfxConfig::anisotropy, 0, 4,
@@ -69,6 +76,10 @@ const std::vector<OptionDesc> kOptions = {
     {"gamma", "Gamma", "Display gamma (100% = unchanged, higher = brighter).", kTabPost, &GfxConfig::gamma,
      50, 200, 5, nullptr, "%d%%"},
     {"saturation", "Saturation", "Color saturation.", kTabPost, &GfxConfig::saturation, 0, 200, 10, nullptr, "%d%%"},
+    {"werehog_battle_music", "Werehog Battle Music", "Disable to keep the Night stage music during Werehog fights.", kTabGameplay,
+     &GfxConfig::werehog_battle_music, 0, 1, 1, kOnOff, nullptr},
+    {"skip_cutscenes", "Skip Cutscenes", "Always Allow lets you skip pre-rendered cutscenes anytime with Start, Enter or Space.", kTabGameplay,
+     &GfxConfig::skip_cutscenes, 0, 2, 1, kSkipCutscenes, nullptr},
 };
 
 std::mutex g_mutex;
@@ -132,7 +143,7 @@ size_t index_of(const OptionDesc& o) { return size_t(&o - kOptions.data()); }
 const std::vector<OptionDesc>& options() { return kOptions; }
 
 const char* tab_name(int tab) {
-    static const char* const names[kTabCount] = {"GX Fidelity", "HD", "Post-Processing"};
+    static const char* const names[kTabCount] = {"GX Fidelity", "HD", "Post-Processing", "Gameplay"};
     return tab >= 0 && tab < kTabCount ? names[tab] : "";
 }
 

@@ -5,42 +5,55 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 namespace swa {
 
 // Bit-exact single<->double conversions: Broadway keeps SNaN payloads when data (often non-float
 // struct contents) moves through FPRs, while x86 cvtss2sd/cvtsd2ss would set the quiet bit.
-inline double f32_to_f64(float f) {
-    const uint32_t b = std::bit_cast<uint32_t>(f);
-    if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x7FFFFFu))
-        return std::bit_cast<double>((uint64_t(b >> 31) << 63) | 0x7FF0000000000000ull | (uint64_t(b & 0x7FFFFFu) << 29));
-    if ((b & 0x7F800000u) == 0 && (b & 0x7FFFFFu)) {  // denormal: widen exactly, DAZ would zero it
-        const uint32_t m = b & 0x7FFFFFu;
-        const int p = 31 - std::countl_zero(m);
-        return std::bit_cast<double>((uint64_t(b >> 31) << 63) | (uint64_t(p + 874) << 52) | ((uint64_t(m) << (52 - p)) & 0xFFFFFFFFFFFFFull));
+[[gnu::noinline]] inline double f32_to_f64_slow(uint32_t b) {
+    if ((b & 0x7F800000u) == 0x7F800000u) {
+        if (b & 0x7FFFFFu)
+            return std::bit_cast<double>((uint64_t(b >> 31) << 63) | 0x7FF0000000000000ull | (uint64_t(b & 0x7FFFFFu) << 29));
+        return double(std::bit_cast<float>(b));
     }
-    return double(f);
+    const uint32_t m = b & 0x7FFFFFu;
+    if (m == 0u) return double(std::bit_cast<float>(b));
+    const int p = 31 - std::countl_zero(m);
+    return std::bit_cast<double>((uint64_t(b >> 31) << 63) | (uint64_t(p + 874) << 52) | ((uint64_t(m) << (52 - p)) & 0xFFFFFFFFFFFFFull));
 }
-inline float f64_to_f32(double d) {
-    if (d != d) {
-        const uint64_t u = std::bit_cast<uint64_t>(d);
-        return std::bit_cast<float>(uint32_t(u >> 63 << 31) | 0x7F800000u | uint32_t((u >> 29) & 0x7FFFFFu));
+[[gnu::always_inline]] inline double f32_to_f64(float f) {
+    const uint32_t b = std::bit_cast<uint32_t>(f);
+    const uint32_t exp = b & 0x7F800000u;
+    if (__builtin_expect((exp - 0x00800000u) < 0x7F000000u || (b & 0x7FFFFFFFu) == 0u, 1))
+        return double(f);
+    return f32_to_f64_slow(b);
+}
+[[gnu::noinline]] inline float f64_to_f32_slow(uint64_t u) {
+    const int e = int((u >> 52) & 0x7FF);
+    if (e == 0x7FF) {
+        if (u & 0xFFFFFFFFFFFFFull)
+            return std::bit_cast<float>(uint32_t(u >> 63 << 31) | 0x7F800000u | uint32_t((u >> 29) & 0x7FFFFFu));
+        return float(std::bit_cast<double>(u));
     }
-    // Single-denormal range: converted exactly (round to nearest even) like stfs on Broadway. The host runs
-    // with FTZ (NI mode emulation) and float(d) would give 0, zeroing small integers copied with lfs/stfs.
+    const uint64_t m = (u & 0xFFFFFFFFFFFFFull) | (1ull << 52);
+    const int r = 926 - e;
+    uint64_t q = m >> r;
+    const uint64_t rem = m & ((1ull << r) - 1), half = 1ull << (r - 1);
+    if (rem > half || (rem == half && (q & 1))) ++q;
+    return std::bit_cast<float>(uint32_t(u >> 63 << 31) | uint32_t(q));
+}
+[[gnu::always_inline]] inline float f64_to_f32(double d) {
     const uint64_t u = std::bit_cast<uint64_t>(d);
-    if (const int e = int((u >> 52) & 0x7FF); e >= 874 && e < 897) {
-        const uint64_t m = (u & 0xFFFFFFFFFFFFFull) | (1ull << 52);
-        const int r = 926 - e;
-        uint64_t q = m >> r;
-        const uint64_t rem = m & ((1ull << r) - 1), half = 1ull << (r - 1);
-        if (rem > half || (rem == half && (q & 1))) ++q;
-        return std::bit_cast<float>(uint32_t(u >> 63 << 31) | uint32_t(q));
-    }
-    return float(d);
+    const uint32_t e = uint32_t((u >> 52) & 0x7FFu);
+    if (__builtin_expect(e != 0x7FFu && (e < 874u || e >= 897u), 1))
+        return float(d);
+    return f64_to_f32_slow(u);
 }
 
 /// Virtual Wii memory space (MEM1: 24 MB at 0x80000000, MEM2: 64 MB at 0x90000000).
@@ -62,51 +75,79 @@ public:
     static constexpr uint32_t MMIO2_BASE = 0xCD000000u;
     static constexpr uint32_t MMIO2_SIZE = 0x00810000u;
 
-    WiiMemory() : mem1_(MEM1_SIZE, 0), mem2_(MEM2_SIZE, 0),
-                  mmio1_(MMIO1_SIZE, 0), mmio2_(MMIO2_SIZE, 0) {}
+    WiiMemory() {
+        void* region = ::mmap(nullptr, 0x100000000ULL, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) std::abort();
+        base_ = static_cast<uint8_t*>(region);
+        memfd1_ = ::memfd_create("swa_mem1", 0);
+        memfd2_ = ::memfd_create("swa_mem2", 0);
+        if (memfd1_ < 0 || memfd2_ < 0 || ::ftruncate(memfd1_, MEM1_SIZE) != 0 || ::ftruncate(memfd2_, MEM2_SIZE) != 0)
+            std::abort();
+        if (::mmap(base_ + MEM1_BASE, MEM1_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd1_, 0) == MAP_FAILED ||
+            ::mmap(base_ + UNCACHED1_BASE, MEM1_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd1_, 0) == MAP_FAILED ||
+            ::mmap(base_ + MEM2_BASE, MEM2_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd2_, 0) == MAP_FAILED ||
+            ::mmap(base_ + UNCACHED2_BASE, MEM2_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd2_, 0) == MAP_FAILED)
+            std::abort();
+        m1_ = base_ + MEM1_BASE;
+        m2_ = base_ + MEM2_BASE;
+        mmio1_ = static_cast<uint8_t*>(::mmap(nullptr, MMIO1_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        mmio2_ = static_cast<uint8_t*>(::mmap(nullptr, MMIO2_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (mmio1_ == MAP_FAILED || mmio2_ == MAP_FAILED) std::abort();
+    }
+
+    ~WiiMemory() {
+        if (mmio1_ && mmio1_ != MAP_FAILED) ::munmap(mmio1_, MMIO1_SIZE);
+        if (mmio2_ && mmio2_ != MAP_FAILED) ::munmap(mmio2_, MMIO2_SIZE);
+        if (base_) ::munmap(base_, 0x100000000ULL);
+        if (memfd1_ >= 0) ::close(memfd1_);
+        if (memfd2_ >= 0) ::close(memfd2_);
+    }
+
+    WiiMemory(const WiiMemory&) = delete;
+    WiiMemory& operator=(const WiiMemory&) = delete;
 
     uint8_t* translate(uint32_t vaddr, uint32_t size = 1) {
         if (vaddr >= MEM1_BASE && (vaddr - MEM1_BASE) + size <= MEM1_SIZE) {
-            return mem1_.data() + (vaddr - MEM1_BASE);
+            return m1_ + (vaddr - MEM1_BASE);
         }
         if (vaddr >= MEM2_BASE && (vaddr - MEM2_BASE) + size <= MEM2_SIZE) {
-            return mem2_.data() + (vaddr - MEM2_BASE);
+            return m2_ + (vaddr - MEM2_BASE);
         }
         if (vaddr >= MMIO1_BASE && (vaddr - MMIO1_BASE) + size <= MMIO1_SIZE) {
-            return mmio1_.data() + (vaddr - MMIO1_BASE);
+            return mmio1_ + (vaddr - MMIO1_BASE);
         }
         // Uncached mirrors: 0xC0000000 -> MEM1, 0xD0000000 -> MEM2
         if (vaddr >= UNCACHED1_BASE && (vaddr - UNCACHED1_BASE) + size <= MEM1_SIZE) {
-            return mem1_.data() + (vaddr - UNCACHED1_BASE);
+            return m1_ + (vaddr - UNCACHED1_BASE);
         }
         if (vaddr >= UNCACHED2_BASE && (vaddr - UNCACHED2_BASE) + size <= MEM2_SIZE) {
-            return mem2_.data() + (vaddr - UNCACHED2_BASE);
+            return m2_ + (vaddr - UNCACHED2_BASE);
         }
         if (vaddr >= MMIO2_BASE && (vaddr - MMIO2_BASE) + size <= MMIO2_SIZE) {
-            return mmio2_.data() + (vaddr - MMIO2_BASE);
+            return mmio2_ + (vaddr - MMIO2_BASE);
         }
         return nullptr;
     }
 
     const uint8_t* translate(uint32_t vaddr, uint32_t size = 1) const {
         if (vaddr >= MEM1_BASE && (vaddr - MEM1_BASE) + size <= MEM1_SIZE) {
-            return mem1_.data() + (vaddr - MEM1_BASE);
+            return m1_ + (vaddr - MEM1_BASE);
         }
         if (vaddr >= MEM2_BASE && (vaddr - MEM2_BASE) + size <= MEM2_SIZE) {
-            return mem2_.data() + (vaddr - MEM2_BASE);
+            return m2_ + (vaddr - MEM2_BASE);
         }
         if (vaddr >= MMIO1_BASE && (vaddr - MMIO1_BASE) + size <= MMIO1_SIZE) {
-            return mmio1_.data() + (vaddr - MMIO1_BASE);
+            return mmio1_ + (vaddr - MMIO1_BASE);
         }
         // Uncached mirrors: 0xC0000000 -> MEM1, 0xD0000000 -> MEM2
         if (vaddr >= UNCACHED1_BASE && (vaddr - UNCACHED1_BASE) + size <= MEM1_SIZE) {
-            return mem1_.data() + (vaddr - UNCACHED1_BASE);
+            return m1_ + (vaddr - UNCACHED1_BASE);
         }
         if (vaddr >= UNCACHED2_BASE && (vaddr - UNCACHED2_BASE) + size <= MEM2_SIZE) {
-            return mem2_.data() + (vaddr - UNCACHED2_BASE);
+            return m2_ + (vaddr - UNCACHED2_BASE);
         }
         if (vaddr >= MMIO2_BASE && (vaddr - MMIO2_BASE) + size <= MMIO2_SIZE) {
-            return mmio2_.data() + (vaddr - MMIO2_BASE);
+            return mmio2_ + (vaddr - MMIO2_BASE);
         }
         return nullptr;
     }
@@ -131,67 +172,75 @@ public:
         throw std::out_of_range(buf);
     }
 
-    // Hot paths: MEM1 / MEM2 hit with one comparison each and inline; everything else (uncached mirrors,
-    // MMIO, GX gather pipe, out of bounds) goes through the out-of-line *_slow functions.
+    // Fastmem hot paths: 1 bitmask check covers MEM1, MEM2, and their uncached mirrors (0x80/0x90/0xC0/0xD0);
+    // MMIO (0xCC/0xCD), GX gather pipe, and out-of-bounds go through *_slow.
 #define SWA_HOT [[gnu::always_inline]] inline
     SWA_HOT uint8_t read8(uint32_t vaddr) const {
-        if (const uint32_t o = vaddr - MEM1_BASE; o < MEM1_SIZE) return m1_[o];
-        if (const uint32_t o = vaddr - MEM2_BASE; o < MEM2_SIZE) return m2_[o];
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) return base_[vaddr];
         return read8_slow(vaddr);
     }
 
     SWA_HOT uint16_t read16(uint32_t vaddr) const {
-        uint16_t v;
-        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 2) std::memcpy(&v, m1_ + o, 2);
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 2) std::memcpy(&v, m2_ + o2, 2);
-        else return read16_slow(vaddr);
-        return __builtin_bswap16(v);
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            uint16_t v;
+            std::memcpy(&v, base_ + vaddr, 2);
+            return __builtin_bswap16(v);
+        }
+        return read16_slow(vaddr);
     }
 
     SWA_HOT uint32_t read32(uint32_t vaddr) const {
-        uint32_t v;
-        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 4) std::memcpy(&v, m1_ + o, 4);
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 4) std::memcpy(&v, m2_ + o2, 4);
-        else return read32_slow(vaddr);
-        return __builtin_bswap32(v);
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            uint32_t v;
+            std::memcpy(&v, base_ + vaddr, 4);
+            return __builtin_bswap32(v);
+        }
+        return read32_slow(vaddr);
     }
 
     SWA_HOT void write8(uint32_t vaddr, uint8_t val) {
-        if (const uint32_t o = vaddr - MEM1_BASE; o < MEM1_SIZE) m1_[o] = val;
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 < MEM2_SIZE) m2_[o2] = val;
-        else write8_slow(vaddr, val);
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            base_[vaddr] = val;
+            return;
+        }
+        write8_slow(vaddr, val);
     }
 
     SWA_HOT void write16(uint32_t vaddr, uint16_t val) {
-        const uint16_t v = __builtin_bswap16(val);
-        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 2) std::memcpy(m1_ + o, &v, 2);
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 2) std::memcpy(m2_ + o2, &v, 2);
-        else write16_slow(vaddr, val);
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            const uint16_t v = __builtin_bswap16(val);
+            std::memcpy(base_ + vaddr, &v, 2);
+            return;
+        }
+        write16_slow(vaddr, val);
     }
 
     SWA_HOT void write32(uint32_t vaddr, uint32_t val) {
-        const uint32_t v = __builtin_bswap32(val);
-        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 4) std::memcpy(m1_ + o, &v, 4);
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 4) std::memcpy(m2_ + o2, &v, 4);
-        else write32_slow(vaddr, val);
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            const uint32_t v = __builtin_bswap32(val);
+            std::memcpy(base_ + vaddr, &v, 4);
+            return;
+        }
+        write32_slow(vaddr, val);
     }
 
     SWA_HOT uint64_t read64(uint32_t vaddr) const {
-        uint64_t v;
-        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 8) std::memcpy(&v, m1_ + o, 8);
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 8) std::memcpy(&v, m2_ + o2, 8);
-        else return (uint64_t(read32_slow(vaddr)) << 32) | uint64_t(read32(vaddr + 4));
-        return __builtin_bswap64(v);
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            uint64_t v;
+            std::memcpy(&v, base_ + vaddr, 8);
+            return __builtin_bswap64(v);
+        }
+        return (uint64_t(read32_slow(vaddr)) << 32) | uint64_t(read32(vaddr + 4));
     }
 
     SWA_HOT void write64(uint32_t vaddr, uint64_t val) {
-        const uint64_t v = __builtin_bswap64(val);
-        if (const uint32_t o = vaddr - MEM1_BASE; o <= MEM1_SIZE - 8) std::memcpy(m1_ + o, &v, 8);
-        else if (const uint32_t o2 = vaddr - MEM2_BASE; o2 <= MEM2_SIZE - 8) std::memcpy(m2_ + o2, &v, 8);
-        else {
-            write32_slow(vaddr, uint32_t(val >> 32));
-            write32(vaddr + 4, uint32_t(val & 0xFFFFFFFFu));
+        if (__builtin_expect((vaddr & 0xAC000000u) == 0x80000000u, 1)) {
+            const uint64_t v = __builtin_bswap64(val);
+            std::memcpy(base_ + vaddr, &v, 8);
+            return;
         }
+        write32_slow(vaddr, uint32_t(val >> 32));
+        write32(vaddr + 4, uint32_t(val & 0xFFFFFFFFu));
     }
 
     [[gnu::noinline]] uint8_t read8_slow(uint32_t vaddr) const {
@@ -258,9 +307,9 @@ public:
 
     float read_psq(uint32_t vaddr, uint32_t gqr, int slot) const {
         const uint32_t ld_type = (gqr >> 16) & 7u;
+        if (__builtin_expect(ld_type == 0u, 1)) return read_f32(vaddr + uint32_t(slot) * 4u);
         const float scale = kPow2[32 - gqr_scale(gqr >> 24)];  // dequantize: value * 2^-scale
         switch (ld_type) {
-            case 0: return read_f32(vaddr + uint32_t(slot) * 4u);
             case 4: return float(read8(vaddr + uint32_t(slot))) * scale;
             case 5: return float(read16(vaddr + uint32_t(slot) * 2u)) * scale;
             case 6: return float(int8_t(read8(vaddr + uint32_t(slot)))) * scale;
@@ -273,9 +322,12 @@ public:
 
     void write_psq(uint32_t vaddr, uint32_t gqr, int slot, float v) {
         const uint32_t st_type = gqr & 7u;
+        if (__builtin_expect(st_type == 0u, 1)) {
+            write_f32(vaddr + uint32_t(slot) * 4u, v);
+            return;
+        }
         const float scale = kPow2[32 + gqr_scale(gqr >> 8)];  // quantize: value * 2^scale
         switch (st_type) {
-            case 0: write_f32(vaddr + uint32_t(slot) * 4u, v); break;
             // Quantized stores saturate to the integer type's range (Broadway behavior)
             case 4: write8(vaddr + uint32_t(slot), uint8_t(sat(v * scale, 0.0f, 255.0f))); break;
             case 5: write16(vaddr + uint32_t(slot) * 2u, uint16_t(sat(v * scale, 0.0f, 65535.0f))); break;
@@ -295,12 +347,13 @@ private:
         }
     }
 
-    std::vector<uint8_t> mem1_;
-    std::vector<uint8_t> mem2_;
-    std::vector<uint8_t> mmio1_;
-    std::vector<uint8_t> mmio2_;
-    uint8_t* m1_ = mem1_.data();
-    uint8_t* m2_ = mem2_.data();
+    uint8_t* base_ = nullptr;
+    uint8_t* m1_ = nullptr;
+    uint8_t* m2_ = nullptr;
+    uint8_t* mmio1_ = nullptr;
+    uint8_t* mmio2_ = nullptr;
+    int memfd1_ = -1;
+    int memfd2_ = -1;
 };
 
 }  // namespace swa

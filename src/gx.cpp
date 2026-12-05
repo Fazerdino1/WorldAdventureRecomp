@@ -1,6 +1,7 @@
 #include "gx.hpp"
 
 #include "gx_gl.hpp"
+#include "logger.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
 
@@ -70,6 +71,8 @@ constexpr size_t kStageKick = 128u << 10, kQueueMax = 4u << 20;  // the CPU stal
 uint32_t g_cp[256];
 uint32_t g_vsize_cache[8] = {};
 uint8_t g_vsize_valid = 0;
+uint8_t g_vd_valid = 0;
+const WiiMemory* g_vd_mem = nullptr;
 uint32_t g_bp[256];
 uint32_t g_bp_mask = 0xFFFFFFu;
 bool g_bp_dirty = true;
@@ -118,14 +121,22 @@ inline uint32_t to_virtual(uint32_t phys) { return (phys & 0x3FFFFFFFu) | 0x8000
 // Register writes
 
 void cp_write(uint8_t reg, uint32_t v) {
+    if (g_cp[reg] == v) return;
     g_cp[reg] = v;
-    if (reg == 0x50 || reg == 0x60 || (reg >= 0x70 && reg < 0x98)) g_vsize_valid = 0;
+    if (reg == 0x50 || reg == 0x60 || (reg >= 0x70 && reg < 0x98)) {
+        g_vsize_valid = 0;
+        g_vd_valid = 0;
+    } else if (reg >= 0xA0 && reg < 0xC0) {
+        g_vd_valid = 0;
+    }
 }
 
 void xf_write(uint32_t addr, uint32_t v) {
     if (addr < 0x1100u) {
+        if (g_xf[addr] == v) return;
         g_xf[addr] = v;
         if (addr >= 0x600u) g_xf_dirty = true;
+        if (addr == 0x1018u || addr == 0x1019u) g_vd_valid = 0;
     }
 }
 
@@ -183,6 +194,7 @@ void efb_copy(WiiMemory& mem, uint32_t cmd) {
             std::cout << "[GX] window closed\n";
             // guest threads are still running: skip static destructors (std::exit aborts on them)
             std::fflush(nullptr);
+            swa::log::flush();
             std::_Exit(0);
         }
     }
@@ -195,8 +207,11 @@ void bp_write(WiiMemory& mem, uint32_t v) {
         val = (g_bp[reg] & ~g_bp_mask) | (val & g_bp_mask);
         g_bp_mask = 0xFFFFFFu;
     }
+    const uint32_t old_val = g_bp[reg];
     g_bp[reg] = val;
-    if (reg != 0xFE) {
+    const bool non_draw_reg = (reg == 0xFE || reg == 0x45 || reg == 0x47 || reg == 0x48 ||
+                               (reg >= 0x49 && reg <= 0x52) || (reg >= 0x64 && reg <= 0x66) || reg == 0x22);
+    if (!non_draw_reg && val != old_val) {
         g_bp_dirty = true;
         ++g_bp_gen;
         if (reg == 0x59) g_xf_dirty = true;
@@ -425,6 +440,37 @@ VertexDesc make_vertex_desc(WiiMemory& mem, int vat) {
     return vd;
 }
 
+VertexDesc g_vd_cache[8]{};
+
+const VertexDesc& get_vertex_desc(WiiMemory& mem, int vat) {
+    if (g_vd_mem != &mem) {
+        g_vd_mem = &mem;
+        g_vd_valid = 0;
+    }
+    const uint8_t bit = uint8_t(1u << vat);
+    if (!(g_vd_valid & bit)) {
+        g_vd_cache[vat] = make_vertex_desc(mem, vat);
+        g_vd_valid |= bit;
+    }
+    return g_vd_cache[vat];
+}
+
+struct VertexScratch {
+    gxgl::Vertex* ptr = nullptr;
+    size_t cap = 0;
+    ~VertexScratch() { std::free(ptr); }
+    void ensure(size_t n) {
+        if (n <= cap) return;
+        size_t nc = cap ? cap : 256;
+        while (nc < n) nc *= 2;
+        ptr = static_cast<gxgl::Vertex*>(std::realloc(ptr, nc * sizeof(gxgl::Vertex)));
+        cap = nc;
+    }
+    gxgl::Vertex& operator[](size_t i) { return ptr[i]; }
+    const gxgl::Vertex& operator[](size_t i) const { return ptr[i]; }
+    gxgl::Vertex* data() { return ptr; }
+};
+
 inline const uint8_t* fast_attr_ptr(WiiMemory& mem, const AttrDesc& ad, const uint8_t*& p, uint32_t size, int sub = 0) {
     if (ad.mode == 1) {
         const uint8_t* r = p;
@@ -643,6 +689,51 @@ float light_alpha(const DrawCtx& d, uint32_t ctrl, const float pos[3], const flo
     return mat * std::clamp(la, 0.0f, 1.0f);
 }
 
+inline uint32_t pack_rgba8(float r, float g, float b, float a) {
+    auto u = [](float x) -> uint32_t {
+        if (!(x > 0.0f)) return 0u;
+        if (x >= 1.0f) return 255u;
+        return uint32_t(x * 255.0f + 0.5f);
+    };
+    return u(r) | (u(g) << 8) | (u(b) << 16) | (u(a) << 24);
+}
+
+void light_rgb_alpha(const DrawCtx& d, uint32_t cctrl, uint32_t actrl, const float pos[3], const float nrm[3],
+                     const float amb[4], const float mat[4], float out[4]) {
+    const bool lit_rgb = ((cctrl >> 1) & 1) != 0;
+    const bool lit_a = ((actrl >> 1) & 1) != 0;
+    if (lit_rgb && lit_a && (cctrl & 0x7FFEu) == (actrl & 0x7FFEu)) {
+        float lr = amb[0], lg = amb[1], lb = amb[2], la = amb[3];
+        uint32_t mask = ((cctrl >> 2) & 15u) | (((cctrl >> 11) & 15u) << 4);
+        const uint32_t diffuse_fn = (cctrl >> 7) & 3u;
+        const bool atten = ((cctrl >> 10) & 1) != 0, spot = ((cctrl >> 9) & 1) != 0;
+        for (int l = 0; mask; ++l, mask >>= 1) {
+            if (!(mask & 1u)) continue;
+            const auto& L = d.lights[l];
+            const float w = light_contrib(L, diffuse_fn, atten, spot, pos, nrm);
+            lr += L.color[0] * w;
+            lg += L.color[1] * w;
+            lb += L.color[2] * w;
+            la += L.color[3] * w;
+        }
+        out[0] = mat[0] * std::clamp(lr, 0.0f, 1.0f);
+        out[1] = mat[1] * std::clamp(lg, 0.0f, 1.0f);
+        out[2] = mat[2] * std::clamp(lb, 0.0f, 1.0f);
+        out[3] = mat[3] * std::clamp(la, 0.0f, 1.0f);
+        return;
+    }
+    if (!lit_rgb) {
+        out[0] = mat[0]; out[1] = mat[1]; out[2] = mat[2];
+    } else {
+        light_rgb(d, cctrl, pos, nrm, amb, mat, out);
+    }
+    if (!lit_a) {
+        out[3] = mat[3];
+    } else {
+        out[3] = light_alpha(d, actrl, pos, nrm, amb[3], mat[3]);
+    }
+}
+
 inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) {
     float view[3];
     const uint32_t pbase = rv.pn_mtx * 4u;
@@ -682,30 +773,32 @@ inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) 
 
     // Color channels
     static const float kOne[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float ch_col[2][4]{};
     if (d.nchan == 0u) {
-        std::memset(out.col0, 0, sizeof(out.col0) + sizeof(out.col1));
+        out.col0 = 0u;
+        out.col1 = 0u;
     } else {
         for (uint32_t ch = 0; ch < d.nchan; ++ch) {
             const uint32_t cctrl = d.cctrl[ch], actrl = d.actrl[ch];
             const float* vtx = rv.has_col[ch] ? rv.col[ch] : (ch == 1 && rv.has_col[0] ? rv.col[0] : nullptr);
             const float* vc = vtx ? vtx : kOne;
-            const float* mat = (cctrl & 1) ? vc : d.matreg[ch];
+            const float* mat_rgb = (cctrl & 1) ? vc : d.matreg[ch];
             const float mat_a = (actrl & 1) ? vc[3] : d.matreg[ch][3];
-            float* dst = ch == 0 ? out.col0 : out.col1;
-            if (d.active_lights == 0u || !((cctrl >> 1) & 1)) {
-                dst[0] = mat[0]; dst[1] = mat[1]; dst[2] = mat[2];
+            const float* amb_rgb = ((cctrl >> 6) & 1) ? vc : d.ambreg[ch];
+            const float amb_a = ((actrl >> 6) & 1) ? vc[3] : d.ambreg[ch][3];
+            const float mat4[4] = {mat_rgb[0], mat_rgb[1], mat_rgb[2], mat_a};
+            const float amb4[4] = {amb_rgb[0], amb_rgb[1], amb_rgb[2], amb_a};
+            if (d.active_lights == 0u) {
+                ch_col[ch][0] = mat4[0];
+                ch_col[ch][1] = mat4[1];
+                ch_col[ch][2] = mat4[2];
+                ch_col[ch][3] = mat4[3];
             } else {
-                const float* amb = ((cctrl >> 6) & 1) ? vc : d.ambreg[ch];
-                light_rgb(d, cctrl, view, nrm, amb, mat, dst);
-            }
-            if (d.active_lights == 0u || !((actrl >> 1) & 1)) {
-                dst[3] = mat_a;
-            } else {
-                const float amb_a = ((actrl >> 6) & 1) ? vc[3] : d.ambreg[ch][3];
-                dst[3] = light_alpha(d, actrl, view, nrm, amb_a, mat_a);
+                light_rgb_alpha(d, cctrl, actrl, view, nrm, amb4, mat4, ch_col[ch]);
             }
         }
-        if (d.nchan < 2u) std::memset(out.col1, 0, sizeof(out.col1));
+        out.col0 = pack_rgba8(ch_col[0][0], ch_col[0][1], ch_col[0][2], ch_col[0][3]);
+        out.col1 = (d.nchan >= 2u) ? pack_rgba8(ch_col[1][0], ch_col[1][1], ch_col[1][2], ch_col[1][3]) : 0u;
     }
 
     // Texture coordinate generation
@@ -724,7 +817,7 @@ inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) 
         }
         t[2] = 1.0f;
         if (type == 2 || type == 3) {  // SRTG from color channel
-            const float* c = type == 2 ? out.col0 : out.col1;
+            const float* c = ch_col[type - 2];
             t[0] = c[0];
             t[1] = c[1];
             continue;
@@ -820,7 +913,8 @@ const gxgl::DrawState& draw_state() {
 
 // Lines and points (SU_LPSIZE, BP 0x22: line width bits 0-7, point size bits 8-15, in 1/6 EFB pixel).
 // As on the GP, a line is widened along y when it is mostly horizontal and along x otherwise.
-void expand_lines_points(uint32_t prim, const gxgl::Vertex* v, uint32_t count, std::vector<gxgl::Vertex>& out) {
+void expand_lines_points(uint32_t prim, const gxgl::Vertex* v, uint32_t count,
+                         std::vector<gxgl::Vertex>& out, std::vector<uint32_t>* out_idx) {
     const float px_x = 2.0f / float(gxgl::kEfbWidth), px_y = 2.0f / float(gxgl::kEfbHeight);  // NDC per EFB pixel
     const auto quad = [&](const gxgl::Vertex& a, const gxgl::Vertex& b, float ox_a, float oy_a, float ox_b, float oy_b) {
         gxgl::Vertex q[4] = {a, a, b, b};
@@ -828,7 +922,13 @@ void expand_lines_points(uint32_t prim, const gxgl::Vertex* v, uint32_t count, s
         q[1].pos[0] += ox_a * a.pos[3]; q[1].pos[1] += oy_a * a.pos[3];
         q[2].pos[0] += ox_b * b.pos[3]; q[2].pos[1] += oy_b * b.pos[3];
         q[3].pos[0] -= ox_b * b.pos[3]; q[3].pos[1] -= oy_b * b.pos[3];
-        for (int k : {0, 1, 2, 0, 2, 3}) out.push_back(q[k]);
+        if (out_idx) {
+            const uint32_t base = uint32_t(out.size());
+            out.insert(out.end(), q, q + 4);
+            for (uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) out_idx->push_back(base + k);
+        } else {
+            for (int k : {0, 1, 2, 0, 2, 3}) out.push_back(q[k]);
+        }
     };
     if (prim == 0xB8) {
         const float half = float((g_bp[0x22] >> 8) & 0xFF) / 6.0f * 0.5f;
@@ -866,7 +966,7 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
         ++g_draws;
         return;
     }
-    const VertexDesc vd = make_vertex_desc(mem, vat);
+    const VertexDesc& vd = get_vertex_desc(mem, vat);
     if (g_frames == g_trace_live_frame && count > 0) {  // matrix / raw vertex dump when the matrix slot changes
         static uint32_t last_mtx = ~0u, last_proj = ~0u;
         const uint8_t* q = p;
@@ -883,12 +983,11 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
             std::printf("\n");
         }
     }
-    // reused across draws: no allocation per primitive
-    static std::vector<gxgl::Vertex> in, tris;
-    static std::vector<float> ndc_x, ndc_y;
-    static std::vector<uint8_t> ndc_ok;
+    // reused across draws: no allocation or zero-initialization per primitive
+    static VertexScratch in;
+    static std::vector<gxgl::Vertex> tris;
     const DrawCtx& dctx = make_draw_ctx();
-    in.resize(count);
+    in.ensure(count);
     uint32_t kept = 0;
     RawVertex rv{};
     for (uint32_t i = 0; i < count; ++i) {
@@ -897,8 +996,90 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
         if (!g_skip_vertex) transform(dctx, rv, in[kept++]);
     }
     count = kept;
+    static const long trace_frame = [] {
+        const char* e = std::getenv("SWA_TRACE_DRAW_FRAME");
+        return e ? std::atol(e) : -1L;
+    }();
+    static const bool trace_multi = std::getenv("SWA_TRACE_TEV_CONFIGS") != nullptr;
+    const bool do_trace = (g_frames == g_trace_live_frame) || (trace_frame >= 0 && tracing_frame(trace_frame)) || trace_multi;
+
+    if (!do_trace) {
+        if ((prim == 0xA8 || prim == 0xB0 || prim == 0xB8) && !gxgl::config().lines_points) return;
+        size_t est_idx = 0;
+        switch (prim) {
+            case 0x80: case 0x88: est_idx = (count / 4u) * 6u; break;
+            case 0x90: est_idx = count - (count % 3u); break;
+            case 0x98: case 0xA0: est_idx = count >= 2 ? (count - 2u) * 3u : 0u; break;
+            case 0xA8: case 0xB0: case 0xB8: est_idx = count * 6u; break;
+            default: log_once(prim, "primitive not rendered"); return;
+        }
+        ++g_draws;
+        if (est_idx == 0) return;
+        const bool is_lp = (prim >= 0xA8);
+        gxgl::DrawState st_lp;
+        const gxgl::DrawState& st_ref = draw_state();
+        const gxgl::DrawState* st_ptr = &st_ref;
+        if (is_lp && st_ref.cull != 0) {
+            st_lp = st_ref;
+            st_lp.cull = 0;
+            st_lp.state_gen = 0;
+            st_ptr = &st_lp;
+        }
+        std::vector<gxgl::Vertex>* batch = nullptr;
+        std::vector<uint32_t>* idx_batch = nullptr;
+        if (!gxgl::batch_begin(mem, *st_ptr, is_lp ? count * 4u : count, est_idx, batch, idx_batch)) return;
+        const size_t start_idx = idx_batch->size();
+        if (!is_lp) {
+            const uint32_t base = uint32_t(batch->size());
+            batch->insert(batch->end(), in.data(), in.data() + count);
+            const auto offscreen_tri = [](const gxgl::Vertex& a, const gxgl::Vertex& b, const gxgl::Vertex& c) {
+                const float wa = a.pos[3], wb = b.pos[3], wc = c.pos[3];
+                return (wa <= 0.0f && wb <= 0.0f && wc <= 0.0f) ||
+                       (a.pos[0] < -wa && b.pos[0] < -wb && c.pos[0] < -wc) ||
+                       (a.pos[0] > wa && b.pos[0] > wb && c.pos[0] > wc) ||
+                       (a.pos[1] < -wa && b.pos[1] < -wb && c.pos[1] < -wc) ||
+                       (a.pos[1] > wa && b.pos[1] > wb && c.pos[1] > wc);
+            };
+            const auto tri_b = [&](uint32_t a, uint32_t b, uint32_t c) {
+                if (offscreen_tri(in[a], in[b], in[c])) return;
+                idx_batch->push_back(base + a);
+                idx_batch->push_back(base + b);
+                idx_batch->push_back(base + c);
+            };
+            switch (prim) {
+                case 0x80: case 0x88:
+                    for (uint32_t i = 0; i + 3 < count; i += 4) {
+                        tri_b(i, i + 1, i + 2);
+                        tri_b(i, i + 2, i + 3);
+                    }
+                    break;
+                case 0x90:
+                    for (uint32_t i = 0; i < est_idx; i += 3) tri_b(i, i + 1, i + 2);
+                    break;
+                case 0x98:
+                    for (uint32_t i = 2; i < count; ++i) {
+                        if (i & 1) tri_b(i - 1, i - 2, i);
+                        else tri_b(i - 2, i - 1, i);
+                    }
+                    break;
+                case 0xA0:
+                    for (uint32_t i = 2; i < count; ++i) tri_b(0, i - 1, i);
+                    break;
+            }
+        } else {
+            expand_lines_points(prim, in.data(), count, *batch, idx_batch);
+        }
+        const size_t added = idx_batch->size() - start_idx;
+        if (added > 0 && gxgl::config().ssao && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
+            gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
+                                  xf_float(0x101F), added);
+        return;
+    }
+
     const bool do_cull = (cull_mode == 1u || cull_mode == 2u);
     const bool cull_flip = (cull_cfg == 2);
+    static std::vector<float> ndc_x, ndc_y;
+    static std::vector<uint8_t> ndc_ok;
     if (do_cull) {
         ndc_x.resize(count);
         ndc_y.resize(count);
@@ -914,82 +1095,6 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
                 ndc_ok[i] = 0u;
             }
         }
-    }
-    static const long trace_frame = [] {
-        const char* e = std::getenv("SWA_TRACE_DRAW_FRAME");
-        return e ? std::atol(e) : -1L;
-    }();
-    static const bool trace_multi = std::getenv("SWA_TRACE_TEV_CONFIGS") != nullptr;
-    const bool do_trace = (g_frames == g_trace_live_frame) || (trace_frame >= 0 && tracing_frame(trace_frame)) || trace_multi;
-
-    if (!do_trace) {
-        if ((prim == 0xA8 || prim == 0xB0 || prim == 0xB8) && !gxgl::config().lines_points) return;
-        size_t est = 0;
-        switch (prim) {
-            case 0x80: case 0x88: est = (count / 4u) * 6u; break;
-            case 0x90: est = count - (count % 3u); break;
-            case 0x98: case 0xA0: est = count >= 2 ? (count - 2u) * 3u : 0u; break;
-            case 0xA8: case 0xB0: case 0xB8: est = count * 6u; break;
-            default: log_once(prim, "primitive not rendered"); return;
-        }
-        ++g_draws;
-        if (est == 0) return;
-        const gxgl::DrawState& st = draw_state();
-        std::vector<gxgl::Vertex>* batch = gxgl::batch_begin(mem, st, est);
-        if (!batch) return;
-        const size_t start_sz = batch->size();
-        const auto offscreen_tri = [](const gxgl::Vertex& a, const gxgl::Vertex& b, const gxgl::Vertex& c) {
-            const float wa = a.pos[3], wb = b.pos[3], wc = c.pos[3];
-            return (wa <= 0.0f && wb <= 0.0f && wc <= 0.0f) ||
-                   (a.pos[0] < -wa && b.pos[0] < -wb && c.pos[0] < -wc) ||
-                   (a.pos[0] > wa && b.pos[0] > wb && c.pos[0] > wc) ||
-                   (a.pos[1] < -wa && b.pos[1] < -wb && c.pos[1] < -wc) ||
-                   (a.pos[1] > wa && b.pos[1] > wb && c.pos[1] > wc);
-        };
-        const auto tri_b = [&](uint32_t a, uint32_t b, uint32_t c) {
-            if (offscreen_tri(in[a], in[b], in[c])) return;
-            if (do_cull && ndc_ok[a] && ndc_ok[b] && ndc_ok[c]) {
-                const float ax = ndc_x[a], ay = ndc_y[a];
-                const float area = (ndc_x[b] - ax) * (ndc_y[c] - ay) - (ndc_x[c] - ax) * (ndc_y[b] - ay);
-                const bool front = cull_flip ? area < 0.0f : area > 0.0f;
-                if (cull_mode == 1u ? !front : front) return;
-            }
-            batch->push_back(in[a]);
-            batch->push_back(in[b]);
-            batch->push_back(in[c]);
-        };
-        switch (prim) {
-            case 0x80: case 0x88:
-                for (uint32_t i = 0; i + 3 < count; i += 4) {
-                    tri_b(i, i + 1, i + 2);
-                    tri_b(i, i + 2, i + 3);
-                }
-                break;
-            case 0x90:
-                if (!do_cull && est <= 12) {
-                    batch->insert(batch->end(), in.data(), in.data() + est);
-                } else {
-                    for (uint32_t i = 0; i < est; i += 3) tri_b(i, i + 1, i + 2);
-                }
-                break;
-            case 0x98:
-                for (uint32_t i = 2; i < count; ++i) {
-                    if (i & 1) tri_b(i - 1, i - 2, i);
-                    else tri_b(i - 2, i - 1, i);
-                }
-                break;
-            case 0xA0:
-                for (uint32_t i = 2; i < count; ++i) tri_b(0, i - 1, i);
-                break;
-            case 0xA8: case 0xB0: case 0xB8:
-                expand_lines_points(prim, in.data(), count, *batch);
-                break;
-        }
-        const size_t added = batch->size() - start_sz;
-        if (added > 0 && gxgl::config().ssao && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
-            gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
-                                  xf_float(0x101F), added);
-        return;
     }
 
     tris.clear();
@@ -1016,7 +1121,7 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
             const uint32_t n3 = count - (count % 3u);
             tris.reserve(n3);
             if (!do_cull) {
-                tris.assign(in.begin(), in.begin() + n3);
+                tris.assign(in.data(), in.data() + n3);
             } else {
                 for (uint32_t i = 0; i < n3; i += 3) tri(i, i + 1, i + 2);
             }
@@ -1035,7 +1140,7 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
             break;
         case 0xA8: case 0xB0: case 0xB8:  // lines, line strip, points: expanded to screen-space quads
             if (!gxgl::config().lines_points) return;
-            expand_lines_points(prim, in.data(), count, tris);
+            expand_lines_points(prim, in.data(), count, tris, nullptr);
             break;
         default:
             log_once(prim, "primitive not rendered");
@@ -1055,7 +1160,8 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
                     (unsigned long long)g_draws, prim, count, vat, g_cp[0x50], g_cp[0x60], g_cp[0x70 + vat],
                     g_cp[0x30] & 63, g_xf[0x1026], st.num_stages, st.stages[0][0], st.tex[0].image0 >> 20 ? st.tex[0].image0 : 0u,
                     st.blend, st.zmode, st.alpha_compare, tris.size(), nan, outside, v.pos[0], v.pos[1], v.pos[2], v.pos[3],
-                    v.col0[0], v.col0[1], v.col0[2], v.col0[3]);
+                    float((v.col0) & 255u) / 255.0f, float((v.col0 >> 8) & 255u) / 255.0f,
+                    float((v.col0 >> 16) & 255u) / 255.0f, float(v.col0 >> 24) / 255.0f);
     }
     if (trace_frame >= 0 && tracing_frame(trace_frame) && !tris.empty()) {
         const gxgl::DrawState st = draw_state();
@@ -1068,7 +1174,9 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
                     st.stages[0][2], st.tex[0].image0, st.tex[0].image3, st.blend, st.zmode, st.alpha_compare,
                     st.scissor[0], st.scissor[1], st.scissor[2], st.scissor[3], tris[1].pos[0], tris[1].pos[1],
                     tris[1].pos[2], tris[2].pos[0], tris[2].pos[1], tris[2].pos[2],
-                    v.pos[0], v.pos[1], v.pos[2], v.pos[3], v.col0[0], v.col0[1], v.col0[2], v.col0[3], v.tc[0][0],
+                    v.pos[0], v.pos[1], v.pos[2], v.pos[3], float(v.col0 & 255u) / 255.0f,
+                    float((v.col0 >> 8) & 255u) / 255.0f, float((v.col0 >> 16) & 255u) / 255.0f,
+                    float(v.col0 >> 24) / 255.0f, v.tc[0][0],
                     v.tc[0][1], v.tc[0][2], g_cp[0x30] & 63, xf_float(0x101A), xf_float(0x101B), xf_float(0x101C),
                     xf_float(0x101D), xf_float(0x101E), xf_float(0x101F), xf_float(0x1020), xf_float(0x1021),
                     xf_float(0x1022), xf_float(0x1023), xf_float(0x1024), xf_float(0x1025), g_xf[0x1026],
@@ -1135,9 +1243,13 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
             const uint32_t array = 12 + (cmd - 0x20) / 8;
             const uint32_t index = v >> 16, size = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
             const uint32_t src = to_virtual(g_cp[0xA0 + array]) + index * (g_cp[0xB0 + array] & 0xFF);
-            for (uint32_t k = 0; k < size; ++k) {
-                if (const uint8_t* d = mem.translate(src + k * 4, 4)) xf_write(addr + k, be32(d));
-                else log_once(0x20000u | (src >> 16), "XF indexed load from an unmapped address, page");
+            if (const uint8_t* d = mem.translate(src, size * 4u)) {
+                for (uint32_t k = 0; k < size; ++k) xf_write(addr + k, be32(d + k * 4u));
+            } else {
+                for (uint32_t k = 0; k < size; ++k) {
+                    if (const uint8_t* dk = mem.translate(src + k * 4u, 4)) xf_write(addr + k, be32(dk));
+                    else log_once(0x20000u | (src >> 16), "XF indexed load from an unmapped address, page");
+                }
             }
             if (g_frames == g_trace_live_frame) std::printf("  [cmd d%d] XFIDX %02X idx %u addr %03X x%u src %08X first %.4g\n", depth, cmd, index, addr, size, src, xf_float(addr));
             i += 5;
@@ -1224,8 +1336,16 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
     const uint32_t wraw = be32(pi + 8);
     uint32_t wptr = wraw & 0x03FFFFFFu;
     if (base != 0u && end > base) {
+        static uint32_t c_base = 0, c_end = 0;
+        static uint8_t* c_ptr = nullptr;
+        if (c_base != base || c_end != end) {
+            c_base = base;
+            c_end = end;
+            c_ptr = mem.translate(to_virtual(base), end - base);
+        }
         if (wptr + size < end) {
-            if (uint8_t* d = mem.translate(to_virtual(wptr), size)) {
+            uint8_t* d = (c_ptr && wptr >= base) ? (c_ptr + (wptr - base)) : mem.translate(to_virtual(wptr), size);
+            if (d) {
                 if (size == 4u) {
                     const uint32_t be = __builtin_bswap32(value);
                     std::memcpy(d, &be, 4);
@@ -1307,6 +1427,15 @@ void process(WiiMemory& mem) {
 namespace {
 
 void decode_pending(WiiMemory& mem, const uint8_t* data, size_t len) {
+    if (g_read == g_fifo.size() && !g_processing) {
+        g_fifo.clear();
+        g_read = 0;
+        g_processing = true;
+        const size_t consumed = run(mem, data, len, 0);
+        g_processing = false;
+        if (consumed < len) g_fifo.insert(g_fifo.end(), data + consumed, data + len);
+        return;
+    }
     g_fifo.insert(g_fifo.end(), data, data + len);
     process(mem);
 }

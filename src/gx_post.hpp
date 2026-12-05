@@ -15,10 +15,10 @@ struct SceneDepth {
 /// True when the presented image goes through the post-processing chain (else it is a plain blit).
 bool wanted(const gfx::GfxConfig& cfg);
 
-/// Presents the rectangle (sx, sy, sw, sh) of the read framebuffer `src_fbo` (GL pixels, bottom-up)
+/// Presents the rectangle (sx, sy, sw, sh) of `src_tex` (size efb_w x efb_h, GL pixels, bottom-up)
 /// into the viewport (vx, vy, vw, vh) of the window: SSAO, bloom, radial blur, exposure / ACES / gamma /
 /// saturation, then FXAA at window resolution. Runs on the thread that owns the GL context.
-void present(unsigned src_fbo, const SceneDepth& depth, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
+void present(unsigned src_tex, int efb_w, int efb_h, const SceneDepth& depth, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
              const gfx::GfxConfig& cfg);
 
 }  // namespace swa::post

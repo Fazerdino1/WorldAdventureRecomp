@@ -987,11 +987,16 @@ void draw(int dw, int dh) {
     const bool attached = (open && g_in_options.load()) || (!open && g_entry_focus.load());
     if ((!open && !hint && !entry) || dw <= 0 || dh <= 0 || !init_gl()) return;
 
-    // The game's 4:3 image inside the window
-    float vw = float(dw), vh = vw * 3.0f / 4.0f;
-    if (vh > float(dh)) {
-        vh = float(dh);
-        vw = vh * 4.0f / 3.0f;
+    // The game's active image inside the window (4:3, 16:9, or Fill Window)
+    const int ar = gfx::get().aspect_ratio;
+    float vw = float(dw), vh = float(dh);
+    if (ar != 2) {
+        const float aspect = (ar == 0) ? (4.0f / 3.0f) : (16.0f / 9.0f);
+        vh = vw / aspect;
+        if (vh > float(dh)) {
+            vh = float(dh);
+            vw = vh * aspect;
+        }
     }
     g_dw = dw;
     g_dh = dh;

@@ -17,10 +17,12 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sys/mman.h>
 #include <thread>
 #include <unordered_map>
 #include <mutex>
 #include <unordered_set>
+#include <utility>
 
 namespace swa {
 
@@ -124,9 +126,11 @@ RecompFunc g_lifted_airdrag_up = nullptr;           // 0x800AFAC8 AirDrag coef p
 RecompFunc g_lifted_airdrag_down = nullptr;         // 0x800AFA60 AirDrag coef param(2)/param(0x62)^2*[952]
 
 bool guest_vec3_finite(WiiMemory& mem, uint32_t a) {
-    if (!mem.translate(a, 12)) return false;
-    for (uint32_t k = 0; k < 12; k += 4)
-        if (!std::isfinite(mem.read_f32(a + k))) return false;
+    const uint8_t* p = mem.translate(a, 12);
+    if (!p) return false;
+    for (uint32_t k = 0; k < 12; k += 4) {
+        if ((p[k] & 0x7Fu) == 0x7Fu && (p[k + 1] & 0x80u) != 0u) return false;
+    }
     return true;
 }
 
@@ -421,6 +425,51 @@ void hle_cam_motion_speed(PPCContext& ctx, WiiMemory& mem) {
 // CONF_GetEuRGB60: PAL60 enabled, so the game uses a 60 Hz refresh instead of 50 Hz
 void hle_conf_get_eurgb60(PPCContext& ctx, WiiMemory&) { ctx.r[3] = 1u; }
 
+// 0x8043C8D4 CONFGetAspectRatio(): 0 = 4:3, 1 = 16:9 (native Wii widescreen)
+void hle_conf_get_aspect_ratio(PPCContext& ctx, WiiMemory&) {
+    ctx.r[3] = (gfx::get().aspect_ratio != 0) ? 1u : 0u;
+}
+
+// 0x802217C4 SoundStreamManager::PlayStart_SonicBattleBGM():
+// Optional toggle in Gameplay settings to keep Night stage BGM during Werehog fights.
+RecompFunc g_lifted_battle_bgm_start = nullptr;
+
+void hle_werehog_battle_bgm_start(PPCContext& ctx, WiiMemory& mem) {
+    if (gfx::get().werehog_battle_music == 0) return;
+    g_lifted_battle_bgm_start(ctx, mem);
+}
+
+// 0x803374B0 CheckSkipMovie():
+// Allows skipping pre-rendered cutscenes anytime (mode 1) or automatically (mode 2).
+RecompFunc g_lifted_check_skip_movie = nullptr;
+
+void hle_check_skip_movie(PPCContext& ctx, WiiMemory& mem) {
+    const int mode = gfx::get().skip_cutscenes;
+    if (mode == 0) {
+        g_lifted_check_skip_movie(ctx, mem);
+        return;
+    }
+    const uint32_t self = ctx.r[3];
+    PPCContext qctx = ctx;
+    qctx.r[3] = self;
+    swa_call(qctx, mem, 0x80337624u);
+    if (qctx.r[3] != 0u || mem.read8(self + 92u) == 0u) {
+        ctx.r[3] = 0u;
+        return;
+    }
+    if (mode == 2) {  // Auto Skip
+        ctx.r[3] = 1u;
+        return;
+    }
+    // Always Allow: Start/+ on controller, or Enter / Escape / Space on keyboard
+    swa_call(qctx, mem, 0x80008860u);
+    swa_call(qctx, mem, 0x8001F054u);
+    const bool pad_skip = (qctx.r[3] != 0u) && ((mem.read32(qctx.r[3] + 8u) & 4u) != 0u);
+    const bool key_skip = !gxgl::input_captured() &&
+                          (gxgl::key_held(40) || gxgl::key_held(41) || gxgl::key_held(44));
+    ctx.r[3] = (pad_skip || key_skip) ? 1u : 0u;
+}
+
 void hle_vi_get_tv_format(PPCContext& ctx, WiiMemory&) {
     ctx.r[3] = 1u;  // VI_PAL (matching RSVP8P PAL disc)
     if (trace_enabled()) {
@@ -474,7 +523,7 @@ static void ensure_wpad_cbs(WiiMemory& mem) {
         const uint32_t cb = swa::swa_arena_alloc(mem, 4096u, 32u);
         mem.zero_bytes(cb, 4096u);
         mem.write32(cb + 2236u, ch == 0u ? 0u : 0xFFFFFFFFu);  // status
-        mem.write8(cb + 2241u, ch == 0u ? 1u : 253u);          // devType (FREESTYLE vs NOT_FOUND)
+        mem.write8(cb + 2241u, ch == 0u ? (gxgl::classic_mode() ? 2u : 1u) : 253u);  // devType (CLASSIC / FREESTYLE vs NOT_FOUND)
         mem.write32(cb + 2268u, ch == 0u ? 1u : 0u);           // handshakeFinished
         mem.write32(0x8080F050u + ch * 4u, cb);
     }
@@ -484,6 +533,19 @@ void hle_wpad_init(PPCContext& ctx, WiiMemory& mem) {
     ensure_wpad_cbs(mem);
     ctx.r[3] = 0;
     if (trace_enabled()) std::cout << "  [HLE] WPADInit()\n";
+}
+
+// 0x803718D0 SystemData::GetController():
+// Keep the game's HUD/QTE/athletic controller type in sync with Classic Controller mode
+// so native Classic Controller prompts (cp_ev__ath_cla, Classic QTEs, etc.) are loaded
+// instead of Wii Remote + Nunchuk prompts (cp_ev_ath_wii).
+void hle_system_get_controller(PPCContext& ctx, WiiMemory& mem) {
+    if (gxgl::classic_mode()) {
+        if (ctx.r[3]) mem.write8(ctx.r[3] + 5u, 1u);
+        ctx.r[3] = 1u;  // Classic Controller
+        return;
+    }
+    ctx.r[3] = ctx.r[3] ? uint32_t(int32_t(int8_t(mem.read8(ctx.r[3] + 5u)))) : 0u;
 }
 
 // WPADControl* (0x8046F9DC, speaker/DPD command): no Bluetooth stack, report success via callback
@@ -875,15 +937,29 @@ uint32_t swa_mftbu() {
 
 // Direct-indexed dispatch for MEM1 code (main.dol and the module loaded on the heap)
 constexpr uint32_t kFlatBase = 0x80000000u, kFlatSize = 0x01800000u;
-std::vector<RecompFunc>& flat_table() {
-    static std::vector<RecompFunc> flat(kFlatSize / 4u, nullptr);
-    return flat;
+RecompFunc* alloc_flat_table() {
+    constexpr size_t bytes = (kFlatSize / 4u) * sizeof(RecompFunc);
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) return static_cast<RecompFunc*>(p);
+    return static_cast<RecompFunc*>(std::calloc(kFlatSize / 4u, sizeof(RecompFunc)));
 }
-RecompFunc* const g_flat = flat_table().data();
+RecompFunc* const g_flat = alloc_flat_table();
 
 void swa_register_func(uint32_t vaddr, RecompFunc fn) {
+    if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) {
+        g_flat[(vaddr - kFlatBase) >> 2] = fn;
+        return;
+    }
     dispatch_table()[vaddr] = fn;
-    if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) flat_table()[(vaddr - kFlatBase) >> 2] = fn;
+}
+
+RecompFunc swa_get_func(uint32_t vaddr) {
+    if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) {
+        return g_flat[(vaddr - kFlatBase) >> 2];
+    }
+    auto& tbl = dispatch_table();
+    auto it = tbl.find(vaddr);
+    return it != tbl.end() ? it->second : nullptr;
 }
 
 // Native HLE for hot libc memory/string functions (with lifted fallback for MMIO/gather-pipe/cross-region)
@@ -894,6 +970,8 @@ RecompFunc g_lifted_memcmp = nullptr;
 RecompFunc g_lifted_strlen = nullptr;
 RecompFunc g_lifted_strcmp = nullptr;
 RecompFunc g_lifted_strncmp = nullptr;
+RecompFunc g_lifted_strcpy = nullptr;
+RecompFunc g_lifted_dvd_convert_path = nullptr;
 
 inline bool mem_span(const WiiMemory& mem, uint32_t vaddr, const uint8_t*& ptr, uint32_t& avail) {
     if (vaddr >= WiiMemory::MEM1_BASE && vaddr < WiiMemory::MEM1_BASE + WiiMemory::MEM1_SIZE) {
@@ -980,10 +1058,15 @@ void hle_strlen(PPCContext& ctx, WiiMemory& mem) {
 void hle_strcmp(PPCContext& ctx, WiiMemory& mem) {
     const uint8_t *pa = nullptr, *pb = nullptr;
     uint32_t avail_a = 0, avail_b = 0;
-    if (mem_span(mem, ctx.r[3], pa, avail_a) && mem_span(mem, ctx.r[4], pb, avail_b) &&
-        std::memchr(pa, 0, avail_a) && std::memchr(pb, 0, avail_b)) {
-        ctx.r[3] = uint32_t(int32_t(std::strcmp(reinterpret_cast<const char*>(pa), reinterpret_cast<const char*>(pb))));
-        return;
+    if (mem_span(mem, ctx.r[3], pa, avail_a) && mem_span(mem, ctx.r[4], pb, avail_b)) {
+        const uint32_t n = std::min(avail_a, avail_b);
+        if (n > 0) {
+            const int r = std::strncmp(reinterpret_cast<const char*>(pa), reinterpret_cast<const char*>(pb), n);
+            if (r != 0 || std::memchr(pa, 0, n) != nullptr) {
+                ctx.r[3] = uint32_t(int32_t(r));
+                return;
+            }
+        }
     }
     g_lifted_strcmp(ctx, mem);
 }
@@ -1005,22 +1088,155 @@ void hle_strncmp(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_strncmp(ctx, mem);
 }
 
+void hle_strcpy(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t dst = ctx.r[3], src = ctx.r[4];
+    const uint8_t* ps = nullptr;
+    uint32_t avail_s = 0;
+    if (mem_span(mem, src, ps, avail_s)) {
+        if (const void* z = std::memchr(ps, 0, avail_s)) {
+            const uint32_t len = uint32_t(static_cast<const uint8_t*>(z) - ps) + 1u;
+            if (dst != WiiMemory::kGatherPipe) {
+                if (uint8_t* pd = mem.translate(dst, len)) {
+                    std::memmove(pd, ps, len);
+                    return;
+                }
+            }
+        }
+    }
+    g_lifted_strcpy(ctx, mem);
+}
+
+template <uint32_t First>
+void hle_savefpr(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t count = 32u - First;
+    const uint32_t base = ctx.r[11] - count * 8u;
+    if (uint8_t* p = mem.translate(base, count * 8u)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t be = __builtin_bswap64(std::bit_cast<uint64_t>(ctx.f[First + i]));
+            std::memcpy(p + i * 8u, &be, 8u);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) mem.write_f64(base + i * 8u, ctx.f[First + i]);
+}
+
+template <uint32_t First>
+void hle_restfpr(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t count = 32u - First;
+    const uint32_t base = ctx.r[11] - count * 8u;
+    if (const uint8_t* p = mem.translate(base, count * 8u)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t v;
+            std::memcpy(&v, p + i * 8u, 8u);
+            ctx.f[First + i] = std::bit_cast<double>(__builtin_bswap64(v));
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) ctx.f[First + i] = mem.read_f64(base + i * 8u);
+}
+
+template <uint32_t First>
+void hle_savegpr(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t count = 32u - First;
+    const uint32_t base = ctx.r[11] - count * 4u;
+    if (uint8_t* p = mem.translate(base, count * 4u)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t be = __builtin_bswap32(ctx.r[First + i]);
+            std::memcpy(p + i * 4u, &be, 4u);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) mem.write32(base + i * 4u, ctx.r[First + i]);
+}
+
+template <uint32_t First>
+void hle_restgpr(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t count = 32u - First;
+    const uint32_t base = ctx.r[11] - count * 4u;
+    if (const uint8_t* p = mem.translate(base, count * 4u)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t v;
+            std::memcpy(&v, p + i * 4u, 4u);
+            ctx.r[First + i] = __builtin_bswap32(v);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) ctx.r[First + i] = mem.read32(base + i * 4u);
+}
+
+template <size_t... Is>
+void register_save_rest_helpers(std::index_sequence<Is...>) {
+    (swa_register_func(0x80416444u + uint32_t(Is) * 4u, &hle_savefpr<14u + uint32_t(Is)>), ...);
+    (swa_register_func(0x80416490u + uint32_t(Is) * 4u, &hle_restfpr<14u + uint32_t(Is)>), ...);
+    (swa_register_func(0x804164DCu + uint32_t(Is) * 4u, &hle_savegpr<14u + uint32_t(Is)>), ...);
+    (swa_register_func(0x80416528u + uint32_t(Is) * 4u, &hle_restgpr<14u + uint32_t(Is)>), ...);
+}
+
+void hle_dvd_convert_path(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t path_addr = ctx.r[3];
+    g_lifted_dvd_convert_path(ctx, mem);
+    if (int32_t(ctx.r[3]) >= 0 || !g_dvd_fst) return;
+
+    const uint8_t* p = nullptr;
+    uint32_t avail = 0;
+    if (!mem_span(mem, path_addr, p, avail)) return;
+    const void* z = std::memchr(p, 0, avail);
+    if (!z) return;
+    const std::string path(reinterpret_cast<const char*>(p), static_cast<const uint8_t*>(z) - p);
+
+    const int32_t cur_dir = static_cast<int32_t>(mem.read32(ctx.r[13] + uint32_t(-4656)));
+    const int32_t entry = g_dvd_fst->path_to_entrynum(path, cur_dir);
+    if (entry < 0) return;
+
+    const uint32_t fst_start = mem.read32(ctx.r[13] + uint32_t(-4632));
+    const uint32_t fst_str = mem.read32(ctx.r[13] + uint32_t(-4636));
+    const auto& raw = g_dvd_fst->raw_bytes();
+    if (!raw.empty()) {
+        const uint8_t* guest_fst = mem.translate(FST_VADDR, static_cast<uint32_t>(raw.size()));
+        if (guest_fst) {
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (guest_fst[i] != raw[i]) {
+                    std::cout << "  [DVD] FST memory corrupted at offset 0x" << std::hex << i
+                              << " (addr=0x" << (FST_VADDR + i) << "), restoring " << std::dec
+                              << raw.size() << " bytes\n";
+                    mem.write_bytes(FST_VADDR, raw.data(), static_cast<uint32_t>(raw.size()));
+                    break;
+                }
+            }
+        }
+        if (fst_start != FST_VADDR) {
+            mem.write32(ctx.r[13] + uint32_t(-4632), FST_VADDR);
+            mem.write32(ctx.r[13] + uint32_t(-4636), FST_VADDR + static_cast<uint32_t>(g_dvd_fst->entry_count() * 12u));
+        }
+    }
+
+    std::cout << "  [DVD] lifted DVDConvertPathToEntrynum failed for '" << path
+              << "' (curDir=" << cur_dir << ", FstStart=0x" << std::hex << fst_start
+              << ", FstStr=0x" << fst_str << std::dec << ") -> host FST resolved entrynum=" << entry << "\n";
+    ctx.r[3] = static_cast<uint32_t>(entry);
+}
+
 void swa_register_sdk_hle() {
     // Hot libc memory/string HLE
-    g_lifted_memcpy = dispatch_table().at(0x80004338u);
+    g_lifted_memcpy = swa_get_func(0x80004338u);
     swa_register_func(0x80004338u, &hle_memcpy);
-    g_lifted_memset = dispatch_table().at(0x8000443Cu);
+    g_lifted_memset = swa_get_func(0x8000443Cu);
     swa_register_func(0x8000443Cu, &hle_memset);
-    g_lifted_memmove = dispatch_table().at(0x8041BCD0u);
+    g_lifted_memmove = swa_get_func(0x8041BCD0u);
     swa_register_func(0x8041BCD0u, &hle_memmove);
-    g_lifted_memcmp = dispatch_table().at(0x8041BDF4u);
+    g_lifted_memcmp = swa_get_func(0x8041BDF4u);
     swa_register_func(0x8041BDF4u, &hle_memcmp);
-    g_lifted_strlen = dispatch_table().at(0x804158A4u);
+    g_lifted_strlen = swa_get_func(0x804158A4u);
     swa_register_func(0x804158A4u, &hle_strlen);
-    g_lifted_strcmp = dispatch_table().at(0x8041FECCu);
+    g_lifted_strcmp = swa_get_func(0x8041FECCu);
     swa_register_func(0x8041FECCu, &hle_strcmp);
-    g_lifted_strncmp = dispatch_table().at(0x8041FFE8u);
+    g_lifted_strncmp = swa_get_func(0x8041FFE8u);
     swa_register_func(0x8041FFE8u, &hle_strncmp);
+    g_lifted_strcpy = swa_get_func(0x8041FD50u);
+    swa_register_func(0x8041FD50u, &hle_strcpy);
+    register_save_rest_helpers(std::make_index_sequence<18>{});
+    g_lifted_dvd_convert_path = swa_get_func(0x803F36F0u);
+    swa_register_func(0x803F36F0u, &hle_dvd_convert_path);
     // Known libc/libm addresses from ProjectSWA_R.sel
     swa_register_func(0x804226D0u, &hle_cosf);
     swa_register_func(0x8042279Cu, &hle_sinf);
@@ -1033,7 +1249,7 @@ void swa_register_sdk_hle() {
     swa_register_func(0x80422770u, &hle_powf);
     swa_register_func(0x8041E70Cu, &hle_rand);
     // Revolution OS / VI HLE stubs
-    g_lifted_os_init = dispatch_table().at(0x803E491Cu);
+    g_lifted_os_init = swa_get_func(0x803E491Cu);
     swa_register_func(0x803E491Cu, &hle_os_init);
     swa_register_func(0x80430CE0u, &hle_os_init_syscall);
     swa_register_func(0x803E6F44u, &hle_os_report);
@@ -1047,6 +1263,7 @@ void swa_register_sdk_hle() {
     swa_register_func(0x8046D844u, &hle_wpad_get_status);
     swa_register_func(0x8046EB3Cu, &hle_wpad_probe);
     swa_register_func(0x8046EE50u, &hle_wpad_get_info_async);
+    swa_register_func(0x803718D0u, &hle_system_get_controller);
     swa_register_func(0x8041177Cu, &hle_gx_get_yscale_factor);
     swa_register_func(0x80402B18u, &hle_ai_src_init);
     swa_register_func(0x803E6004u, &hle_os_init_audio_system);
@@ -1065,47 +1282,52 @@ void swa_register_sdk_hle() {
     swa_register_func(0x803E6390u, &hle_dc_zero_range);  // DCZeroRange
     swa_register_func(0x80415E50u, &hle_construct_array);
     swa_register_func(0x8046F9DCu, &hle_wpad_control);
+    swa_register_func(0x8043C8D4u, &hle_conf_get_aspect_ratio);
+    g_lifted_battle_bgm_start = swa_get_func(0x802217C4u);
+    if (g_lifted_battle_bgm_start) swa_register_func(0x802217C4u, &hle_werehog_battle_bgm_start);
+    g_lifted_check_skip_movie = swa_get_func(0x803374B0u);
+    if (g_lifted_check_skip_movie) swa_register_func(0x803374B0u, &hle_check_skip_movie);
     if (!fps30_mode()) {
         swa_register_func(0x8043C99Cu, &hle_conf_get_eurgb60);
-        g_lifted_set_frame_rate = dispatch_table().at(0x80013A8Cu);
+        g_lifted_set_frame_rate = swa_get_func(0x80013A8Cu);
         swa_register_func(0x80013A8Cu, &hle_set_frame_rate);
-        g_lifted_cam_motion_speed = dispatch_table().at(0x801F22C8u);
+        g_lifted_cam_motion_speed = swa_get_func(0x801F22C8u);
         swa_register_func(0x801F22C8u, &hle_cam_motion_speed);
     }
     if (std::getenv("SWA_NO_NAN_GUARD") == nullptr) {
-        g_lifted_castray = dispatch_table().at(0x805CCF7Cu);
+        g_lifted_castray = swa_get_func(0x805CCF7Cu);
         swa_register_func(0x805CCF7Cu, &hle_castray_guard);
-        g_lifted_set_velocity = dispatch_table().at(0x800B00A0u);
+        g_lifted_set_velocity = swa_get_func(0x800B00A0u);
         swa_register_func(0x800B00A0u, &hle_vec_arg_guard<&g_lifted_set_velocity, 0x800B00A0u>);
-        g_lifted_proxy_set_velocity = dispatch_table().at(0x8015569Cu);
+        g_lifted_proxy_set_velocity = swa_get_func(0x8015569Cu);
         swa_register_func(0x8015569Cu, &hle_vec_arg_guard<&g_lifted_proxy_set_velocity, 0x8015569Cu>);
-        g_lifted_airdrag_up = dispatch_table().at(0x800AFAC8u);
+        g_lifted_airdrag_up = swa_get_func(0x800AFAC8u);
         swa_register_func(0x800AFAC8u, &hle_airdrag_guard<&g_lifted_airdrag_up, 0x800AFAC8u>);
-        g_lifted_airdrag_down = dispatch_table().at(0x800AFA60u);
+        g_lifted_airdrag_down = swa_get_func(0x800AFA60u);
         swa_register_func(0x800AFA60u, &hle_airdrag_guard<&g_lifted_airdrag_down, 0x800AFA60u>);
     }
-    g_lifted_day_sonic_key_attach = dispatch_table().at(0x80020868u);
+    g_lifted_day_sonic_key_attach = swa_get_func(0x80020868u);
     swa_register_func(0x80020868u, &hle_day_sonic_key_attach);
-    g_lifted_werehog_input = dispatch_table().at(0x801BC78Cu);
+    g_lifted_werehog_input = swa_get_func(0x801BC78Cu);
     swa_register_func(0x801BC78Cu, &hle_werehog_input);
     g_dash_probe = std::getenv("SWA_DASH_PROBE") != nullptr;
-    g_lifted_dash_update = dispatch_table().at(0x801BDAC8u);
+    g_lifted_dash_update = swa_get_func(0x801BDAC8u);
     swa_register_func(0x801BDAC8u, &hle_werehog_dash_update);
     if (g_dash_probe) {
-        g_lifted_player_input = dispatch_table().at(0x80199390u);
+        g_lifted_player_input = swa_get_func(0x80199390u);
         swa_register_func(0x80199390u, &hle_probe_player_input);
     }
     if (std::getenv("SWA_ANIM_PROBE")) {
-        g_lifted_nn_scale = dispatch_table().at(0x804ABC94u);
+        g_lifted_nn_scale = swa_get_func(0x804ABC94u);
         swa_register_func(0x804ABC94u, &hle_probe_nn_scale);
-        g_lifted_nn_make_scale = dispatch_table().at(0x804AB8ECu);
+        g_lifted_nn_make_scale = swa_get_func(0x804AB8ECu);
         swa_register_func(0x804AB8ECu, &hle_probe_nn_make_scale);
-        g_lifted_nn_quat_mtx = dispatch_table().at(0x804ABB6Cu);
+        g_lifted_nn_quat_mtx = swa_get_func(0x804ABB6Cu);
         swa_register_func(0x804ABB6Cu, &hle_probe_nn_quat_mtx);
     }
     sched_register_hle();
-    ax_register_hle(dispatch_table());
-    ui::register_option_entry(dispatch_table());  // "Graphics Settings" row under the Options menu
+    ax_register_hle();
+    ui::register_option_entry();  // "Graphics Settings" row under the Options menu
 }
 
 thread_local PPCContext* g_current_ctx = nullptr;
@@ -1178,15 +1400,17 @@ const bool g_fast_dispatch = [] {
 }();
 }  // namespace
 
+void swa_set_thread_context(PPCContext* ctx, WiiMemory* mem) {
+    g_current_ctx = ctx;
+    g_current_mem = mem;
+}
+
 void swa_call(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
-    g_current_ctx = &ctx;
-    g_current_mem = &mem;
     if (__builtin_expect(g_fast_dispatch, 1)) {
         const uint32_t off = vaddr - kFlatBase;
         RecompFunc fn = off < kFlatSize ? g_flat[off >> 2] : nullptr;
-        // _savegpr/_restgpr helpers keep their native fast path; unknown targets take the slow path
-        if (__builtin_expect(fn != nullptr && (vaddr - 0x80416444u) > (0x8041656Cu - 0x80416444u), 1)) {
-            if (__builtin_expect((++g_total_calls & 0x3FFu) == 0u, 0)) sched_poll(ctx, mem);
+        if (__builtin_expect(fn != nullptr, 1)) {
+            if (__builtin_expect((++g_total_calls & 0xFFFu) == 0u, 0)) sched_poll(ctx, mem);
             fn(ctx, mem);
             return;
         }
@@ -1264,7 +1488,7 @@ void swa_call_slow(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
     static int trace_always_count = 0;
     if (!traced.empty() && traced.count(vaddr) && trace_live) {
         RecompFunc tf = nullptr;
-        if (vaddr - kFlatBase < kFlatSize) tf = flat_table()[(vaddr - kFlatBase) >> 2];
+        if (vaddr - kFlatBase < kFlatSize) tf = g_flat[(vaddr - kFlatBase) >> 2];
         // =3: only calls whose pointed-to floats (r3..r6) contain a NaN, with the guest back chain
         bool nan_arg = false;
         if (trace_live_env[0] == '3') {
@@ -1327,7 +1551,7 @@ void swa_call_slow(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
 
     RecompFunc fn = nullptr;
     if (vaddr - kFlatBase < kFlatSize) {
-        fn = flat_table()[(vaddr - kFlatBase) >> 2];
+        fn = g_flat[(vaddr - kFlatBase) >> 2];
     } else if (auto it = dispatch_table().find(vaddr); it != dispatch_table().end()) {
         fn = it->second;
     }

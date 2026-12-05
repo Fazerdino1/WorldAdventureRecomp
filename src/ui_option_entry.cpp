@@ -73,17 +73,17 @@ void hle_kpad_read_lang(PPCContext& ctx, WiiMemory& mem) {
 
 }  // namespace
 
-void register_option_entry(std::unordered_map<uint32_t, RecompFunc>& table) {
-    if (auto it = table.find(0x80358144u); it != table.end()) {
-        g_lifted_option_update = it->second;
+void register_option_entry() {
+    if (RecompFunc fn = swa_get_func(0x80358144u)) {
+        g_lifted_option_update = fn;
         swa_register_func(0x80358144u, &hle_option_update);
     }
-    if (auto it = table.find(0x8035778Cu); it != table.end()) {
-        g_lifted_option_nav = it->second;
+    if (RecompFunc fn = swa_get_func(0x8035778Cu)) {
+        g_lifted_option_nav = fn;
         swa_register_func(0x8035778Cu, &hle_option_nav);
     }
-    if (auto it = table.find(0x8048084Cu); it != table.end()) {
-        g_kpad_read = it->second;
+    if (RecompFunc fn = swa_get_func(0x8048084Cu)) {
+        g_kpad_read = fn;
         swa_register_func(0x8048084Cu, &hle_kpad_read_lang);
     }
 }

@@ -23,6 +23,8 @@ swa_profile.txt
 trace_request
 dump_request
 *.log
+log.txt
+log(*).txt
 swa_graphics.cfg
 textures/*
 !textures/xbox/

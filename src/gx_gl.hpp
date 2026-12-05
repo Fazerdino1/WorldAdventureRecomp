@@ -19,8 +19,8 @@ constexpr int kEfbHeight = 528;
 /// One transformed vertex: position already in GL clip space (GX viewport folded in).
 struct Vertex {
     float pos[4];
-    float col0[4];
-    float col1[4];
+    uint32_t col0;
+    uint32_t col1;
     float tc[8][3];
 };
 
@@ -70,8 +70,9 @@ void note_projection(float p0, float p2, float p4, float p5, float zr, float zf,
 
 /// GX primitives are converted to triangles by the caller.
 void draw_triangles(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>& verts);
-/// Direct-append into the active GX batch (flushes if state changed); returns nullptr if renderer is unavailable.
-std::vector<Vertex>* batch_begin(WiiMemory& mem, const DrawState& st, size_t reserve_extra);
+/// Direct-append into the active GX indexed batch (flushes if state changed); returns false if renderer is unavailable.
+bool batch_begin(WiiMemory& mem, const DrawState& st, size_t reserve_verts, size_t reserve_idx,
+                 std::vector<Vertex>*& out_verts, std::vector<uint32_t>*& out_idx);
 
 /// TMEM palette storage (LOADTLUT): byte offset -> big-endian 16-bit entries.
 void load_tlut(WiiMemory& mem, uint32_t src_addr, uint32_t tmem_offset, uint32_t bytes);

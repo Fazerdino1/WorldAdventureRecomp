@@ -8,15 +8,15 @@ namespace swa {
 /// PowerPC Broadway/Gekko CPU register context for recompiled functions.
 struct PPCContext {
     std::array<uint32_t, 32> r{};
-    std::array<double, 32> f{};
-    std::array<float, 32> ps1{};  // Paired-single upper slot (ps0 stored as float(f[i]))
     std::array<uint8_t, 8> cr{};  // bit 3=LT(8), 2=GT(4), 1=EQ(2), 0=SO(1)
-    std::array<uint32_t, 8> gqr{};  // Graphics Quantization Registers (SPR 912..919)
     uint32_t lr = 0;
     uint32_t ctr = 0;
     uint32_t xer = 0;
     uint32_t msr = 0;
     uint32_t fpscr = 0;
+    std::array<uint32_t, 8> gqr{};  // Graphics Quantization Registers (SPR 912..919)
+    std::array<double, 32> f{};
+    std::array<float, 32> ps1{};  // Paired-single upper slot (ps0 stored as float(f[i]))
 
     uint32_t get_cr() const {
         uint32_t v = 0;
@@ -73,8 +73,13 @@ void swa_nan_hit(uint32_t pc, double value);
 #include <xmmintrin.h>
 inline void swa_enable_non_ieee_mode() { _mm_setcsr(_mm_getcsr() | 0x8040u); }
 
-// Emitted by the lifter after FP arithmetic: a predictable, almost free test
+// Emitted by the lifter after FP arithmetic; disabled by default for maximum FP/I-cache speed
+// (compile with -DSWA_ENABLE_NAN_LOG to enable SWA_NAN_LOG NaN-origin hunting).
+#ifdef SWA_ENABLE_NAN_LOG
 #define SWA_FCHK(pc, rd) \
     do { \
         if (__builtin_expect((std::bit_cast<uint64_t>(ctx.f[rd]) & 0x7FF0000000000000ull) == 0x7FF0000000000000ull, 0)) ::swa::swa_nan_hit((pc), ctx.f[rd]); \
     } while (0)
+#else
+#define SWA_FCHK(pc, rd) ((void)0)
+#endif

@@ -10,7 +10,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <set>
 #include <vector>
@@ -465,7 +464,8 @@ struct StmDevice : Device {
     }
 };
 
-std::map<int32_t, std::unique_ptr<Device>> g_fds;
+constexpr int32_t kMaxFds = 32;
+std::array<std::unique_ptr<Device>, kMaxFds> g_fds;
 bool g_trace = false;
 
 int32_t open_device(WiiMemory& mem, const std::string& path, uint32_t mode) {
@@ -498,7 +498,8 @@ int32_t open_device(WiiMemory& mem, const std::string& path, uint32_t mode) {
     (void)mem;
     dev->name = path;
     int32_t fd = 0;
-    while (g_fds.count(fd)) ++fd;
+    while (fd < kMaxFds && g_fds[fd] != nullptr) ++fd;
+    if (fd >= kMaxFds) return IPC_EINVAL;
     if (g_trace || path.rfind("/dev/", 0) != 0) {
         std::cout << "  [IOS] open " << path << " (mode " << mode << ") -> fd " << fd << "\n";
     }
@@ -514,13 +515,12 @@ int32_t process(WiiMemory& mem, uint32_t req) {
 
     if (cmd == kCmdOpen) return open_device(mem, read_cstr(mem, to_virtual(a[0])), a[1]);
 
-    auto it = g_fds.find(fd);
-    if (it == g_fds.end()) return IPC_EINVAL;
-    Device& dev = *it->second;
+    if (fd < 0 || fd >= kMaxFds || g_fds[fd] == nullptr) return IPC_EINVAL;
+    Device& dev = *g_fds[fd];
     switch (cmd) {
         case kCmdClose: {
             const int32_t r = dev.close();
-            g_fds.erase(it);
+            g_fds[fd].reset();
             return r;
         }
         case kCmdRead: return dev.read(mem, to_virtual(a[0]), a[1]);

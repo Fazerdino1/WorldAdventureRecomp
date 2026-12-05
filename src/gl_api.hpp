@@ -19,8 +19,10 @@ namespace swa::glapi {
     X(PFNGLBINDTEXTUREPROC, BindTexture) X(PFNGLTEXIMAGE2DPROC, TexImage2D)                           \
     X(PFNGLTEXSUBIMAGE2DPROC, TexSubImage2D) X(PFNGLPIXELSTOREIPROC, PixelStorei)                     \
     X(PFNGLTEXPARAMETERIPROC, TexParameteri) X(PFNGLTEXPARAMETERFPROC, TexParameterf)                 \
+    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D)                                            \
     X(PFNGLGENERATEMIPMAPPROC, GenerateMipmap) X(PFNGLACTIVETEXTUREPROC, ActiveTexture)               \
-    X(PFNGLDRAWARRAYSPROC, DrawArrays) X(PFNGLGENBUFFERSPROC, GenBuffers)                             \
+    X(PFNGLDRAWARRAYSPROC, DrawArrays) X(PFNGLDRAWELEMENTSPROC, DrawElements)                         \
+    X(PFNGLGENBUFFERSPROC, GenBuffers)                                                                \
     X(PFNGLBINDBUFFERPROC, BindBuffer) X(PFNGLBUFFERDATAPROC, BufferData)                             \
     X(PFNGLBUFFERSUBDATAPROC, BufferSubData)                                                          \
     X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays) X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray)         \
@@ -35,10 +37,12 @@ namespace swa::glapi {
     X(PFNGLUNIFORM1IVPROC, Uniform1iv) X(PFNGLUNIFORM1UIPROC, Uniform1ui)                             \
     X(PFNGLUNIFORM1FPROC, Uniform1f) X(PFNGLUNIFORM2FPROC, Uniform2f) X(PFNGLUNIFORM4FPROC, Uniform4f) \
     X(PFNGLUNIFORM4UIVPROC, Uniform4uiv) X(PFNGLUNIFORM4FVPROC, Uniform4fv)                           \
-    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)         \
+    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) X(PFNGLDELETEFRAMEBUFFERSPROC, DeleteFramebuffers)   \
+    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)                                                      \
     X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D)                                            \
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer) X(PFNGLGETERRORPROC, GetError)                       \
     X(PFNGLGETFLOATVPROC, GetFloatv) X(PFNGLGETINTEGERVPROC, GetIntegerv)                             \
+    X(PFNGLGETSTRINGPROC, GetString) X(PFNGLGETSTRINGIPROC, GetStringi)                               \
     X(PFNGLUNIFORM1UIVPROC, Uniform1uiv) X(PFNGLUNIFORM2FVPROC, Uniform2fv)                           \
     X(PFNGLUNIFORM4IPROC, Uniform4i)                                                                  \
     X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers) X(PFNGLDELETERENDERBUFFERSPROC, DeleteRenderbuffers) \
@@ -51,6 +55,12 @@ struct Gl {
 #define SWA_GL_DECLARE(type, name) type name = nullptr;
     SWA_GL_FUNCS(SWA_GL_DECLARE)
 #undef SWA_GL_DECLARE
+    // Optional GL 3.2/4.4 persistent-buffer & sync entry points (loaded softly)
+    PFNGLBUFFERSTORAGEPROC BufferStorage = nullptr;
+    PFNGLMAPBUFFERRANGEPROC MapBufferRange = nullptr;
+    PFNGLFENCESYNCPROC FenceSync = nullptr;
+    PFNGLCLIENTWAITSYNCPROC ClientWaitSync = nullptr;
+    PFNGLDELETESYNCPROC DeleteSync = nullptr;
 };
 extern Gl gl;
 

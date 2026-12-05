@@ -1,8 +1,10 @@
 #include "os_sched.hpp"
 
+#include "logger.hpp"
 #include "sdk_hle.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -57,6 +59,7 @@ int (*g_speed_provider)() = nullptr;
 std::mutex g_clock_mutex;
 std::deque<InterruptHandler> g_pending;  // posted by any host thread (the GX thread too), run by the baton holder
 std::mutex g_pending_mutex;
+std::atomic<bool> g_has_pending{false};
 std::condition_variable g_pending_cv;  // wakes the idle loop as soon as an interrupt is posted
 std::chrono::steady_clock::time_point g_next_retrace;
 std::chrono::steady_clock::time_point g_next_audio;
@@ -105,9 +108,12 @@ void run_in_interrupt(PPCContext& ctx, WiiMemory& mem, const InterruptHandler& h
     PPCContext ictx = ctx;
     ictx.r[1] = (ctx.r[1] - 0x800u) & ~0xFu;
     ictx.msr &= ~kMsrEE;
+    PPCContext* const prev_ctx = g_current_ctx;
+    swa_set_thread_context(&ictx, &mem);
     g_in_interrupt = true;
     handler(ictx, mem);
     g_in_interrupt = false;
+    swa_set_thread_context(prev_ctx, &mem);
 }
 
 // Raises a hardware interrupt through the handler the guest installed with __OSSetInterruptHandler
@@ -125,16 +131,22 @@ void raise_interrupt(PPCContext& ctx, WiiMemory& mem, uint32_t interrupt) {
 // Delivers every interrupt that is due; returns true if any was delivered.
 bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     bool delivered = false;
-    for (;;) {
-        InterruptHandler h;
-        {
-            std::lock_guard lk(g_pending_mutex);
-            if (g_pending.empty()) break;
-            h = std::move(g_pending.front());
-            g_pending.pop_front();
+    if (g_has_pending.load(std::memory_order_acquire)) {
+        for (;;) {
+            InterruptHandler h;
+            {
+                std::lock_guard lk(g_pending_mutex);
+                if (g_pending.empty()) {
+                    g_has_pending.store(false, std::memory_order_relaxed);
+                    break;
+                }
+                h = std::move(g_pending.front());
+                g_pending.pop_front();
+                if (g_pending.empty()) g_has_pending.store(false, std::memory_order_relaxed);
+            }
+            run_in_interrupt(ctx, mem, h);
+            delivered = true;
         }
-        run_in_interrupt(ctx, mem, h);
-        delivered = true;
     }
     const auto now = sched_clock();
     if (now >= g_next_retrace) {
@@ -170,6 +182,7 @@ bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     ctx.xer = mem->read32(thread + kCtxXer);
     ctx.msr = mem->read32(thread + kCtxSrr1) | kMsrEE;
     const uint32_t entry = mem->read32(thread + kCtxSrr0);
+    swa_set_thread_context(&ctx, mem);
     if (trace()) {
         std::cout << "  [Sched] start thread 0x" << std::hex << thread << " at 0x" << entry << std::dec << "\n";
     }
@@ -180,9 +193,11 @@ bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     } catch (const std::exception& e) {
         std::cout << "  [Stopped at unmapped access] (thread 0x" << std::hex << thread << std::dec << ") "
                   << e.what() << std::endl;
+        swa::log::flush();
         std::_Exit(1);
     }
     std::cout << "  [Sched] thread 0x" << std::hex << thread << std::dec << " returned from OSExitThread\n";
+    swa::log::flush();
     std::_Exit(1);
 }
 
@@ -215,7 +230,8 @@ void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield) {
     mem.write32(kCurrentThreadAddr, 0u);
     // Idle: no thread ready, wait for the next interrupt to make one runnable
     while (mem.read32(kRunQueueBitsAddr) == 0u) {
-        if (g_sync_hook) g_sync_hook(mem);
+        static uint32_t poll_cnt = 0;
+    if (g_sync_hook && (++poll_cnt & 3u) == 0u) g_sync_hook(mem);
         if (!deliver_due(ctx, mem)) {
             // Sleep (in host time) until the next emulated event
             const auto wait = std::min(g_next_retrace, g_next_audio) - sched_clock();
@@ -234,7 +250,10 @@ void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield) {
         PPCContext cctx = ctx;
         cctx.r[3] = cur;
         cctx.r[4] = next;
+        PPCContext* const prev_ctx = g_current_ctx;
+        swa_set_thread_context(&cctx, &mem);
         swa_call(cctx, mem, cb);
+        swa_set_thread_context(prev_ctx, &mem);
     }
     mem.write32(kCurrentThreadAddr, next);
     mem.write32(kCurrentContextAddr, next);
@@ -274,7 +293,8 @@ void sched_poll(PPCContext& ctx, WiiMemory& mem) {
         if (mem.read32(kCurrentThreadAddr) == 0u) return;
         sched_adopt_current_thread(mem);
     }
-    if (g_sync_hook) g_sync_hook(mem);
+    static uint32_t poll_cnt = 0;
+    if (g_sync_hook && (++poll_cnt & 3u) == 0u) g_sync_hook(mem);
     if (!deliver_due(ctx, mem)) return;
     if (mem.read32(kRunQueueHintAddr) != 0u) {
         PPCContext sctx = ctx;  // the interrupted code's registers must survive the switch untouched
@@ -286,6 +306,7 @@ void sched_post_interrupt(InterruptHandler handler) {
     {
         std::lock_guard lk(g_pending_mutex);
         g_pending.push_back(std::move(handler));
+        g_has_pending.store(true, std::memory_order_release);
     }
     g_pending_cv.notify_all();
 }
@@ -297,13 +318,21 @@ void sched_set_sync_hook(void (*hook)(WiiMemory&)) { g_sync_hook = hook; }
 void sched_set_switch_hook(void (*hook)()) { g_switch_hook = hook; }
 
 std::chrono::steady_clock::time_point sched_clock() {
+    static std::atomic<int64_t> offset_ns{0};
+    static std::atomic<bool> turbo_active{false};
+    const int speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
+    if (__builtin_expect(speed == 1 && !turbo_active.load(std::memory_order_acquire), 1)) {
+        return std::chrono::steady_clock::now() + std::chrono::nanoseconds(offset_ns.load(std::memory_order_relaxed));
+    }
     std::lock_guard lk(g_clock_mutex);
     static auto real_last = std::chrono::steady_clock::now();
     static auto virt = real_last;
     const auto real = std::chrono::steady_clock::now();
-    const int speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
-    virt += (real - real_last) * speed;
+    const int cur_speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
+    virt += (real - real_last) * cur_speed;
     real_last = real;
+    offset_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(virt - real).count(), std::memory_order_relaxed);
+    turbo_active.store(cur_speed > 1, std::memory_order_release);
     return virt;
 }
 

@@ -3,6 +3,7 @@
 #include "generated/recomp_funcs.hpp"
 #include "gx.hpp"
 #include "ios_hle.hpp"
+#include "logger.hpp"
 #include "memory.hpp"
 #include "ppc_context.hpp"
 #include "rso_loader.hpp"
@@ -29,48 +30,65 @@ int main(int argc, char** argv) {
             data_dir = argv[i];
         }
     }
+    if (!run_tests) swa::log::init(argc, argv);
     swa::ui::set_game_data_dir(data_dir);  // game textures used by the Graphics Settings menu
     const std::string dol_path = data_dir + "/sys/main.dol";
     const std::string sel_path = data_dir + "/files/ProjectSWA_R.sel";
     const std::string rso_path = data_dir + "/files/moduleA.rso";
 
     swa::WiiMemory mem;
-    swa::DolInfo dol;
-    if (!swa::load_dol(dol_path, mem, dol)) {
-        return 1;
-    }
+    uint32_t entry_point = 0;
+    bool rso_reloc_ok = false;
+    {
+        swa::DolInfo dol;
+        if (!swa::load_dol(dol_path, mem, dol)) {
+            return 1;
+        }
+        entry_point = dol.entry_point;
 
-    std::cout << "Loaded main.dol:\n";
-    std::cout << "  Entry Point: 0x" << std::hex << std::setw(8) << std::setfill('0')
-              << dol.entry_point << "\n";
-    std::cout << "  Sections:    " << std::dec << dol.sections.size() << "\n";
-    std::cout << "  BSS:         0x" << std::hex << dol.bss_addr << " (" << std::dec
-              << dol.bss_size << " bytes)\n";
+        std::cout << "Loaded main.dol:\n";
+        std::cout << "  Entry Point: 0x" << std::hex << std::setw(8) << std::setfill('0')
+                  << dol.entry_point << "\n";
+        std::cout << "  Sections:    " << std::dec << dol.sections.size() << "\n";
+        std::cout << "  BSS:         0x" << std::hex << dol.bss_addr << " (" << std::dec
+                  << dol.bss_size << " bytes)\n";
 
-    std::cout << "\nFirst 8 instructions at __start (0x" << std::hex << dol.entry_point << "):\n";
-    for (uint32_t i = 0; i < 8; ++i) {
-        const uint32_t pc = dol.entry_point + i * 4;
-        std::cout << "  0x" << std::setw(8) << std::setfill('0') << pc << ": 0x"
-                  << std::setw(8) << std::setfill('0') << mem.read32(pc) << "\n";
-    }
+        std::cout << "\nFirst 8 instructions at __start (0x" << std::hex << dol.entry_point << "):\n";
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t pc = dol.entry_point + i * 4;
+            std::cout << "  0x" << std::setw(8) << std::setfill('0') << pc << ": 0x"
+                      << std::setw(8) << std::setfill('0') << mem.read32(pc) << "\n";
+        }
 
-    swa::RsoModule sel;
-    if (!swa::load_rso_metadata(sel_path, &dol, sel)) {
-        return 1;
-    }
-    std::cout << "\nLoaded SEL (" << sel.name << "): " << std::dec << sel.exports.size()
-              << " exported symbols\n";
+        swa::RsoModule sel;
+        if (!swa::load_rso_metadata(sel_path, &dol, sel)) {
+            return 1;
+        }
+        std::cout << "\nLoaded SEL (" << sel.name << "): " << std::dec << sel.exports.size()
+                  << " exported symbols\n";
 
-    swa::RsoModule rso;
-    if (!swa::load_rso_into_memory(rso_path, mem, 0x90000000u, sel, rso)) {
-        return 1;
+        swa::RsoModule rso;
+        if (!swa::load_rso_into_memory(rso_path, mem, 0x90000000u, sel, rso)) {
+            return 1;
+        }
+        std::cout << "Loaded & relocated RSO (" << rso.name << ") at 0x" << std::hex << rso.base_vaddr
+                  << " (" << std::dec << (rso.total_mapped_size / 1024) << " KB):\n"
+                  << "  Exports: " << rso.exports.size() << ", Imports: " << rso.imports.size() << "\n"
+                  << "  Applied relocs: " << rso.applied_internal << "/" << rso.internal_relocs
+                  << " internal, " << rso.applied_external << "/" << rso.external_relocs
+                  << " external\n";
+
+        uint32_t resolved = 0;
+        for (const auto& imp : rso.imports) {
+            if (sel.symbol_map.count(imp.name)) {
+                ++resolved;
+            }
+        }
+        std::cout << "Resolved moduleA.rso imports against ProjectSWA_R.sel: " << resolved << "/"
+                  << rso.imports.size() << "\n";
+        rso_reloc_ok = (rso.applied_internal == rso.internal_relocs &&
+                        rso.applied_external == rso.external_relocs);
     }
-    std::cout << "Loaded & relocated RSO (" << rso.name << ") at 0x" << std::hex << rso.base_vaddr
-              << " (" << std::dec << (rso.total_mapped_size / 1024) << " KB):\n"
-              << "  Exports: " << rso.exports.size() << ", Imports: " << rso.imports.size() << "\n"
-              << "  Applied relocs: " << rso.applied_internal << "/" << rso.internal_relocs
-              << " internal, " << rso.applied_external << "/" << rso.external_relocs
-              << " external\n";
 
     swa::DvdFst fst;
     if (fst.load(data_dir)) {
@@ -90,15 +108,6 @@ int main(int argc, char** argv) {
         mem.write_bytes(swa::FST_VADDR, raw.data(), static_cast<uint32_t>(raw.size()));
     }
 
-    uint32_t resolved = 0;
-    for (const auto& imp : rso.imports) {
-        if (sel.symbol_map.count(imp.name)) {
-            ++resolved;
-        }
-    }
-    std::cout << "Resolved moduleA.rso imports against ProjectSWA_R.sel: " << resolved << "/"
-              << rso.imports.size() << "\n";
-
     // Register statically recompiled functions, then HLE SDK overrides
     swa::swa_init_low_memory(mem);
     swa::recomp::register_lifted_functions();
@@ -108,6 +117,7 @@ int main(int argc, char** argv) {
 
     swa::PPCContext ctx;
     ctx.r[1] = 0x817FF000u;  // Top of MEM1 stack
+    swa::swa_set_thread_context(&ctx, &mem);
 
     // Test 1: Run lifted memset (0x8000443C -> __fill_mem 0x80004388) on MEM1 scratch area
     constexpr uint32_t TEST_BUF1 = 0x80900000u;
@@ -157,9 +167,11 @@ int main(int argc, char** argv) {
         ctx.r[25] = 0u;
         swa::swa_call(ctx, mem, 0x80416554u);
         assert(ctx.r[25] == 0x12345678u);
-        assert(rso.applied_internal == rso.internal_relocs);
-        assert(rso.applied_external == rso.external_relocs);
+        assert(rso_reloc_ok);
         assert(fst.entry_count() == 5480);
+        assert(fst.path_to_entrynum("./one_wii_lFRA/font/mission_title.onz") == 2742);
+        assert(fst.path_to_entrynum("/one_wii_lFRA/font/../font/./mission_title.onz") == 2742);
+        assert(fst.path_to_entrynum("font/mission_title.onz", 2711) == 2742);
         // Verify GQR paired-single quantization (u16 with scale 1/256 -> ld_type=5, ld_scale=8)
         // lfs/stfs must copy single denormals bit for bit (small integers stored in float fields), even with FTZ on
         for (const uint32_t bits : {0x00000001u, 0x00000005u, 0x007FFFFFu, 0x80000003u, 0x00400000u}) {
@@ -203,7 +215,7 @@ int main(int argc, char** argv) {
     std::cout << "\n[Recomp Trace] Executing lifted __start (0x8000403C):\n";
     ctx.r[1] = 0x817FF000u;
     try {
-        swa::swa_call(ctx, mem, dol.entry_point);
+        swa::swa_call(ctx, mem, entry_point);
     } catch (const std::exception& e) {
         std::cout << "  [Stopped at unmapped access] " << e.what() << " (ctr=0x" << std::hex << ctx.ctr << " lr=0x" << ctx.lr
                   << " r3=0x" << ctx.r[3] << " sp=0x" << ctx.r[1];
@@ -215,8 +227,10 @@ int main(int argc, char** argv) {
             sp = next_sp;
         }
         std::cout << std::dec << ")\n" << std::flush;
+        swa::log::flush();
         std::_Exit(1);
     }
 
+    swa::log::flush();
     return 0;
 }

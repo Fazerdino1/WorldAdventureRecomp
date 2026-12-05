@@ -95,10 +95,17 @@ applies immediately and is saved to `swa_graphics.cfg`; an `SWA_<SETTING>` envir
 the menu is open. (X) / P switches to a compact preview that keeps the game visible.
 The menu is also reachable from the game's own Options menu: press Down on the last row (Rumble) to reach the
 added *Graphics Settings* row, then (A). `SWA_OPTION_ENTRY="top,right"` moves that row (fractions of the image height).
+From there the menu opens as a sub-window beside the game's list, in the game's style; with F1 it opens as a
+centered window over the game, with the game's own help bar. Texts follow the game's language (Japanese, English,
+French, German, Spanish, Italian; `SWA_UI_LANG=fr` forces one). The help-bar words and icons are read from the
+game's `one_wii/option/ui_option_wii.onz` at runtime (nothing of the game is shipped). Fonts: `SWA_UI_FONT`
+(titles), `SWA_UI_ENTRY_FONT` (buttons, default Red Hat Display Black), `SWA_UI_CJK_FONT` (Japanese fallback,
+default Noto Sans CJK JP).
 
-- GX Fidelity: fog, lines & points, mipmaps (game levels, optionally generated), indirect textures, experimental face culling, near plane clipping
-- HD: internal resolution 1x-6x, MSAA, anisotropic filtering, FXAA, HD texture packs, texture dumping
+- GX Fidelity: fog, lines & points, mipmaps (game levels, optionally generated), indirect textures, hardware face culling, near plane clipping
+- HD: internal resolution 1x-6x, **Aspect Ratio** (`Fill Window` / `16:9` native Wii widescreen / `4:3`, zero side bars), **Display Mode** (`Windowed` / borderless `Fullscreen` with **`F11`** or **`Alt+Enter`**), MSAA, anisotropic filtering, FXAA, HD texture packs, texture dumping
 - Post-Processing: ambient occlusion (SSAO), bloom, radial blur, ACES tone mapping, exposure, gamma, saturation
+- Gameplay: **Werehog Battle Music** (disable to keep Night stage BGM during fights, like *Unleashed Recompiled*) and **Skip Cutscenes** (`Default`, `Always Allow` with Start/Enter/Space, or `Auto Skip`)
 
 HD texture packs: turn on *Dump Textures*, play, and the game's textures appear in `textures/dump/<hash>.png`.
 Put an edited (any size) PNG with the same name in `textures/` and turn on *HD Texture Pack*.
@@ -110,8 +117,9 @@ The game runs at **60 FPS** by default (`SWA_FPS30=1` restores 30 FPS) with seve
 
 - **Cutscene camera sync**: compensates the 60 Hz frame-scale multiplier in `CameraMotion::Update` so in-game cutscenes run at normal speed without 5–30s character pose stalls.
 - **Dedicated GX thread & batching**: asynchronous FIFO decoding with direct GX→GL batching, cached XF/BP state, and clip-space triangle rejection.
-- **Specialized TEV shaders**: 6 precompiled shader variants (fast-path 1-stage particles/effects, no-indirect, Early-Z opaque, scalarized TEV registers) plus a 4-VBO rotating streaming ring and 16-entry texture MRU cache.
-- **Native SDK & CPU HLE**: `-O3 -march=native`, native HLE for Wii SDK memory/cache routines (`DC*`/`IC*`, `memcpy`/`memset`), and an 8-slot LRU open-file cache in the disc reader.
+- **Virtual-memory Fastmem & low RSS**: `mmap` + `memfd_create` guest memory mirrors (1-bitmask fast path), demand-paged `g_flat` dispatch table, and `SWA_FCHK` disabled by default (-33 MB binary size, -73% startup RSS).
+- **Specialized TEV shaders & indexed GPU streaming**: 14 precompiled shader variants (`PROG_FAST1`/`PROG_FAST2`, `NO_FOG`, `NO_INDIRECT`, Early-Z opaque), persistently-mapped 4-VBO/4-EBO indexed rings, packed `RGBA8` vertex colors, native `CMPR` (S3TC/DXT1) & `R8`/`RG8` textures, and LRU VRAM eviction (256 MB cap).
+- **Native SDK, Audio & Logging**: lock-free `sched_clock()`, zero-alloc 333 Hz AX DSP mixer, native `SystemData::GetController()` Classic Controller HUD sync, and automatic session/crash logging (`log.txt` + timestamped archives).
 
 ## Useful environment variables
 
@@ -124,6 +132,7 @@ The game runs at **60 FPS** by default (`SWA_FPS30=1` restores 30 FPS) with seve
 - `SWA_DASH_TURN=4.5`: how fast (rad/s) steering turns the Werehog dash held on RT (the game brakes when the stick gets 15° ahead of the Werehog)
 - `SWA_NUNCHUK=1`: gamepad drives an emulated Wii Remote + Nunchuk (shakes simulated) instead of a Classic Controller
 - `SWA_PAD_TYPE=xbox|ps`: force the Xbox or PlayStation controller icon pack instead of auto-detection
+- `SWA_NO_LOG=1`: disables writing `log.txt` (by default every run logs stdout/stderr, crash backtraces, and `[Perf]` telemetry to `log.txt`, archiving the previous `log.txt` as `log(YYYYMMDD_HHMMSS_mmm).txt`)
 - `SWA_FPS30=1`: keeps the original 30 FPS gameplay (by default the game is forced to 60 Hz / 60 FPS)
 - `SWA_NO_NAN_GUARD=1`: disables the guards against non-finite physics values
 - `SWA_TRACE_FUNCS=0x...` + `SWA_TRACE_LIVE=1|2|3`: traces the arguments of guest functions

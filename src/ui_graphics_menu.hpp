@@ -24,7 +24,7 @@ bool captures_input();
 
 /// "Graphics Settings" entry under the game's Options menu (ui_option_entry.cpp): hooks the menu's
 /// cursor function. Call after the lifted functions are registered.
-void register_option_entry(std::unordered_map<uint32_t, RecompFunc>& table);
+void register_option_entry();
 /// Called (guest thread) each frame the Options screen updates: the game's cursor row, the menu state
 /// (0 row list, 1 sub-window, 3 info) and whether its open / close animation plays.
 void note_option_screen(int cursor, int state, bool animating);

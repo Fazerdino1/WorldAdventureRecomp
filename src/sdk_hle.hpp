@@ -10,6 +10,8 @@ namespace swa {
 using RecompFunc = void (*)(PPCContext&, WiiMemory&);
 
 void swa_register_func(uint32_t vaddr, RecompFunc fn);
+RecompFunc swa_get_func(uint32_t vaddr);
+void swa_set_thread_context(PPCContext* ctx, WiiMemory* mem);
 void swa_register_sdk_hle();
 // Raw fst.bin location in MEM1, just above ArenaHi (as laid out by the apploader)
 constexpr uint32_t FST_VADDR = 0x816C0000u;

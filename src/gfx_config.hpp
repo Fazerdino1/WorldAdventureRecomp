@@ -17,8 +17,10 @@ struct GfxConfig {
     int near_clip = 0;     // 0 depth clamp (geometry before the near plane kept), 1 clipped as on hardware
     int indirect = 1;      // GX indirect texture stages (water, heat haze, glass distortion)
     // HD
-    int efb_scale = 2;  // internal resolution multiplier of the 640x528 EFB
-    int msaa = 0;       // 0 off, 1 2x, 2 4x, 3 8x
+    int efb_scale = 2;     // internal resolution multiplier of the 640x528 EFB
+    int aspect_ratio = 2;  // 0 = 4:3, 1 = 16:9, 2 = Fill Window (native 16:9, zero bars)
+    int fullscreen = 0;    // 0 = Windowed, 1 = Fullscreen (F11 / Alt+Enter)
+    int msaa = 0;          // 0 off, 1 2x, 2 4x, 3 8x
     int anisotropy = 0;  // 0 off, 1 2x, 2 4x, 3 8x, 4 16x
     int fxaa = 0;
     int hd_textures = 0;   // textures/<hash>.png replaces the game texture
@@ -35,9 +37,12 @@ struct GfxConfig {
     int exposure = 100;   // percent
     int gamma = 100;      // percent (100 = unchanged)
     int saturation = 100; // percent
+    // Gameplay
+    int werehog_battle_music = 1;  // 0 = Off (keep Night stage BGM), 1 = On
+    int skip_cutscenes = 1;        // 0 = Default, 1 = Always Allow (Start/Enter/Space), 2 = Auto Skip
 };
 
-enum Tab { kTabGx, kTabHd, kTabPost, kTabCount };
+enum Tab { kTabGx, kTabHd, kTabPost, kTabGameplay, kTabCount };
 
 struct OptionDesc {
     const char* key;    // file key; env override is SWA_<KEY in upper case>

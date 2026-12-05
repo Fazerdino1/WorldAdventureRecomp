@@ -31,8 +31,9 @@ bool DvdFst::load(const std::string& data_dir) {
     const auto sz = static_cast<size_t>(f.tellg());
     if (sz < 12) return false;
     f.seekg(0);
-    std::vector<uint8_t> raw(sz);
-    f.read(reinterpret_cast<char*>(raw.data()), sz);
+    raw_fst_.resize(sz);
+    f.read(reinterpret_cast<char*>(raw_fst_.data()), sz);
+    const std::vector<uint8_t>& raw = raw_fst_;
 
     const uint32_t num_entries = be32(&raw[8]);
     const uint32_t str_table_off = num_entries * 12u;
@@ -70,9 +71,35 @@ bool DvdFst::load(const std::string& data_dir) {
     return true;
 }
 
-int32_t DvdFst::path_to_entrynum(const std::string& path) const {
-    std::string norm = path;
-    if (!norm.empty() && norm[0] != '/') norm = "/" + norm;
+int32_t DvdFst::path_to_entrynum(const std::string& path, int32_t current_dir) const {
+    std::string work = path;
+    std::replace(work.begin(), work.end(), '\\', '/');
+    if ((work.empty() || work[0] != '/') &&
+        current_dir > 0 && static_cast<size_t>(current_dir) < entries_.size()) {
+        work = entries_[current_dir].full_path + "/" + work;
+    }
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < work.size()) {
+        const size_t slash = work.find('/', pos);
+        const size_t end = (slash == std::string::npos) ? work.size() : slash;
+        if (end > pos) {
+            const std::string seg = work.substr(pos, end - pos);
+            if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else if (seg != ".") {
+                parts.push_back(seg);
+            }
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    if (parts.empty()) return 0;
+    std::string norm;
+    for (const auto& p : parts) {
+        norm.push_back('/');
+        norm += p;
+    }
     auto it = path_map_.find(to_lower(norm));
     return (it != path_map_.end()) ? it->second : -1;
 }
