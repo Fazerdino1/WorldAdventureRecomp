@@ -54,6 +54,7 @@ struct DrawState {
     std::array<uint32_t, 9> ind_mtx{};   // BP 0x06-0x0E: three 2x3 matrices
     std::array<uint32_t, 16> ind_cmd{};  // BP 0x10-0x1F: per TEV stage indirect command
     std::array<TexBinding, 8> tex{};
+    bool is_hud_2d = false;
 };
 
 bool init();

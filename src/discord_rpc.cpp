@@ -2,9 +2,16 @@
 
 #include "gfx_config.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -21,7 +28,11 @@ namespace swa::discord {
 
 namespace {
 
+#ifdef _WIN32
+HANDLE g_pipe = INVALID_HANDLE_VALUE;
+#else
 int g_sock = -1;
+#endif
 std::mutex g_mtx;
 std::string g_stage = "Menu Principal";
 bool g_last_werehog = false;
@@ -30,22 +41,88 @@ bool g_last_enabled = false;
 std::chrono::steady_clock::time_point g_last_send{};
 std::time_t g_start_time = 0;
 
-bool send_frame(int op, const std::string& json) {
-    if (g_sock < 0) return false;
-    uint32_t hdr[2] = {uint32_t(op), uint32_t(json.size())};
-    ssize_t w1 = ::send(g_sock, hdr, sizeof(hdr), MSG_NOSIGNAL);
-    ssize_t w2 = ::send(g_sock, json.data(), json.size(), MSG_NOSIGNAL);
-    if (w1 != ssize_t(sizeof(hdr)) || w2 != ssize_t(json.size())) {
+void close_ipc() {
+#ifdef _WIN32
+    if (g_pipe != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(g_pipe);
+        g_pipe = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (g_sock >= 0) {
         ::close(g_sock);
         g_sock = -1;
+    }
+#endif
+}
+
+bool ipc_connected() {
+#ifdef _WIN32
+    return g_pipe != INVALID_HANDLE_VALUE;
+#else
+    return g_sock >= 0;
+#endif
+}
+
+bool send_frame(int op, const std::string& json) {
+    if (!ipc_connected()) return false;
+    uint32_t hdr[2] = {uint32_t(op), uint32_t(json.size())};
+#ifdef _WIN32
+    DWORD w1 = 0, w2 = 0;
+    if (!::WriteFile(g_pipe, hdr, sizeof(hdr), &w1, nullptr) || w1 != sizeof(hdr) ||
+        !::WriteFile(g_pipe, json.data(), static_cast<DWORD>(json.size()), &w2, nullptr) ||
+        w2 != static_cast<DWORD>(json.size())) {
+        close_ipc();
         return false;
     }
     return true;
+#else
+    ssize_t w1 = ::send(g_sock, hdr, sizeof(hdr), MSG_NOSIGNAL);
+    ssize_t w2 = ::send(g_sock, json.data(), json.size(), MSG_NOSIGNAL);
+    if (w1 != ssize_t(sizeof(hdr)) || w2 != ssize_t(json.size())) {
+        close_ipc();
+        return false;
+    }
+    return true;
+#endif
+}
+
+void drain_ipc() {
+#ifdef _WIN32
+    if (g_pipe == INVALID_HANDLE_VALUE) return;
+    DWORD avail = 0;
+    if (::PeekNamedPipe(g_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+        char drain[1024];
+        DWORD got = 0;
+        (void)::ReadFile(g_pipe, drain, sizeof(drain), &got, nullptr);
+    }
+#else
+    if (g_sock < 0) return;
+    char drain[1024];
+    (void)::recv(g_sock, drain, sizeof(drain), MSG_DONTWAIT);
+#endif
 }
 
 void try_connect() {
-    if (g_sock >= 0) return;
+    if (ipc_connected()) return;
     static bool logged_missing = false;
+#ifdef _WIN32
+    for (int i = 0; i < 10; ++i) {
+        char path[64];
+        std::snprintf(path, sizeof(path), "\\\\.\\pipe\\discord-ipc-%d", i);
+        HANDLE h = ::CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            g_pipe = h;
+            const char* app_id = std::getenv("SWA_DISCORD_APP_ID");
+            if (!app_id || !*app_id) app_id = "1346901234567890123";
+            char hs[256];
+            std::snprintf(hs, sizeof(hs), "{\"v\":1,\"client_id\":\"%s\"}", app_id);
+            if (!send_frame(0, hs)) continue;
+            drain_ipc();
+            std::cout << "[Discord] Connected to " << path << "\n";
+            return;
+        }
+    }
+#else
     const char* xdg = std::getenv("XDG_RUNTIME_DIR");
     std::vector<std::string> dirs;
     if (xdg && *xdg) {
@@ -69,14 +146,14 @@ void try_connect() {
                 char hs[256];
                 std::snprintf(hs, sizeof(hs), "{\"v\":1,\"client_id\":\"%s\"}", app_id);
                 if (!send_frame(0, hs)) continue;
-                char drain[1024];
-                (void)::recv(g_sock, drain, sizeof(drain), MSG_DONTWAIT);
+                drain_ipc();
                 std::cout << "[Discord] Connected to " << addr.sun_path << "\n";
                 return;
             }
             ::close(fd);
         }
     }
+#endif
     if (!logged_missing) {
         std::cout << "[Discord] No Discord IPC socket found\n";
         logged_missing = true;
@@ -110,10 +187,7 @@ void init() {
 
 void shutdown() {
     std::lock_guard lk(g_mtx);
-    if (g_sock >= 0) {
-        ::close(g_sock);
-        g_sock = -1;
-    }
+    close_ipc();
 }
 
 void note_archive(const std::string& path) {
@@ -128,10 +202,7 @@ void update(bool werehog, float fps) {
     if (!g_start_time) g_start_time = std::time(nullptr);
     const bool enabled = (gfx::get().discord_rpc != 0);
     if (!enabled) {
-        if (g_sock >= 0) {
-            ::close(g_sock);
-            g_sock = -1;
-        }
+        close_ipc();
         g_last_enabled = false;
         return;
     }
@@ -143,19 +214,22 @@ void update(bool werehog, float fps) {
     g_last_stage = g_stage;
     g_last_enabled = true;
 
-    if (g_sock < 0) try_connect();
-    if (g_sock < 0) return;
+    if (!ipc_connected()) try_connect();
+    if (!ipc_connected()) return;
 
     char buf[768];
-    const pid_t pid = ::getpid();
+#ifdef _WIN32
+    const int pid = int(::GetCurrentProcessId());
+#else
+    const int pid = int(::getpid());
+#endif
     const char* form = werehog ? "Werehog (Nuit)" : "Sonic (Jour)";
     std::snprintf(buf, sizeof(buf),
                   "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%d,\"activity\":{\"details\":\"Sonic Unleashed Wii "
                   "Recompiled - %s\",\"state\":\"%s | %.0f FPS\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"1\"}",
-                  int(pid), g_stage.c_str(), form, double(fps), static_cast<long long>(g_start_time));
+                  pid, g_stage.c_str(), form, double(fps), static_cast<long long>(g_start_time));
     send_frame(1, buf);
-    char drain[1024];
-    (void)::recv(g_sock, drain, sizeof(drain), MSG_DONTWAIT);
+    drain_ipc();
 }
 
 }  // namespace swa::discord

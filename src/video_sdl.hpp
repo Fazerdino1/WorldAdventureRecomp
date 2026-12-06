@@ -1,11 +1,13 @@
 #pragma once
 
+#include "dynlib.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace swa {
 
-/// Dynamic SDL2 backend loaded via dlopen("libSDL2-2.0.so.0") — no -dev headers needed.
+/// Dynamic SDL2 backend loaded at runtime (SDL2.dll / libSDL2-2.0.so.0) — no -dev headers needed.
 class SdlVideo {
 public:
     ~SdlVideo();
@@ -18,7 +20,7 @@ public:
     void present_argb8888(const uint32_t* pixels, int width, int height);
 
 private:
-    void* lib_ = nullptr;
+    DynLib lib_;
     void* window_ = nullptr;
     void* renderer_ = nullptr;
     void* texture_ = nullptr;

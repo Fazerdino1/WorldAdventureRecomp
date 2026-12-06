@@ -2,6 +2,7 @@
 #include "dvd_hle.hpp"
 #include "generated/recomp_funcs.hpp"
 #include "gx.hpp"
+#include "installer.hpp"
 #include "ios_hle.hpp"
 #include "logger.hpp"
 #include "memory.hpp"
@@ -22,15 +23,25 @@
 int main(int argc, char** argv) {
     swa_enable_non_ieee_mode();
     bool run_tests = false;
+    bool force_installer = false;
     std::string data_dir = "extracted/DATA";
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--test") {
+        const std::string arg = argv[i];
+        if (arg == "--test") {
             run_tests = true;
+        } else if (arg == "--install" || arg == "--installer") {
+            force_installer = true;
         } else {
-            data_dir = argv[i];
+            data_dir = arg;
         }
     }
     if (!run_tests) swa::log::init(argc, argv);
+    if (!run_tests && (force_installer || !swa::installer::is_game_installed(data_dir))) {
+        if (!swa::installer::run(data_dir)) {
+            swa::log::flush();
+            return 0;
+        }
+    }
     swa::ui::set_game_data_dir(data_dir);  // game textures used by the Graphics Settings menu
     const std::string dol_path = data_dir + "/sys/main.dol";
     const std::string sel_path = data_dir + "/files/ProjectSWA_R.sel";

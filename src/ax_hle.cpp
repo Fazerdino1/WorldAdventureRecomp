@@ -1,11 +1,10 @@
 #include "ax_hle.hpp"
 
+#include "dynlib.hpp"
 #include "gfx_config.hpp"
 #include "gx_gl.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
-
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <array>
@@ -65,16 +64,19 @@ struct Audio {
 void audio_init() {
     g_audio.tried = true;
     if (const char* e = std::getenv("SWA_NO_AUDIO"); e && e[0] == '1') return;
-    void* lib = dlopen("libSDL2-2.0.so.0", RTLD_NOW);
-    if (!lib) return;
-    auto init_sub = reinterpret_cast<int (*)(uint32_t)>(dlsym(lib, "SDL_InitSubSystem"));
-    auto open_dev = reinterpret_cast<uint32_t (*)(const char*, int, const SdlAudioSpec*, SdlAudioSpec*, int)>(
-        dlsym(lib, "SDL_OpenAudioDevice"));
-    auto pause = reinterpret_cast<void (*)(uint32_t, int)>(dlsym(lib, "SDL_PauseAudioDevice"));
-    g_audio.QueueAudio = reinterpret_cast<int (*)(uint32_t, const void*, uint32_t)>(dlsym(lib, "SDL_QueueAudio"));
-    g_audio.GetQueuedAudioSize = reinterpret_cast<uint32_t (*)(uint32_t)>(dlsym(lib, "SDL_GetQueuedAudioSize"));
+    static swa::DynLib s_lib;
+    if (!s_lib.open_sdl2()) return;
+    auto init_sub = s_lib.sym<int (*)(uint32_t)>("SDL_InitSubSystem");
+    auto open_dev = s_lib.sym<uint32_t (*)(const char*, int, const SdlAudioSpec*, SdlAudioSpec*, int)>("SDL_OpenAudioDevice");
+    auto pause = s_lib.sym<void (*)(uint32_t, int)>("SDL_PauseAudioDevice");
+    g_audio.QueueAudio = s_lib.sym<int (*)(uint32_t, const void*, uint32_t)>("SDL_QueueAudio");
+    g_audio.GetQueuedAudioSize = s_lib.sym<uint32_t (*)(uint32_t)>("SDL_GetQueuedAudioSize");
     if (!init_sub || !open_dev || !pause || !g_audio.QueueAudio || !g_audio.GetQueuedAudioSize) return;
+#ifdef _WIN32
+    _putenv_s("SDL_NO_SIGNAL_HANDLERS", "1");
+#else
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);
+#endif
     if (init_sub(0x10u) != 0) return;  // SDL_INIT_AUDIO
     SdlAudioSpec want{};
     want.freq = 32000;

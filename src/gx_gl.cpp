@@ -1,6 +1,7 @@
 #include "gx_gl.hpp"
 
 #include "discord_rpc.hpp"
+#include "dynlib.hpp"
 #include "freecam.hpp"
 #include "gl_api.hpp"
 #include "gx_post.hpp"
@@ -8,7 +9,6 @@
 #include "memory.hpp"
 #include "ui_graphics_menu.hpp"
 
-#include <dlfcn.h>
 #include <png.h>
 
 #include <algorithm>
@@ -50,7 +50,7 @@ constexpr uint32_t SDL_QUIT_EVENT = 0x100u, SDL_KEYDOWN_EVENT = 0x300u, SDL_MOUS
                    SDL_MOUSEWHEEL_EVENT = 0x403u;
 
 struct Sdl {
-    void* lib = nullptr;
+    swa::DynLib lib;
     int (*Init)(uint32_t) = nullptr;
     void* (*CreateWindow)(const char*, int, int, int, int, uint32_t) = nullptr;
     int (*GL_SetAttribute)(int, int) = nullptr;
@@ -142,8 +142,11 @@ struct ProjCandidate {
 std::vector<ProjCandidate> g_proj_candidates;
 post::SceneDepth g_proj_last;
 GLuint g_copy_fbo = 0;
+bool g_efb_hdr = false;
+GLuint g_hud_fbo = 0, g_hud_color = 0;
+bool g_has_3d_draws = false, g_has_hud_draws = false;
 struct Uniforms {
-    GLint num_stages, stage, regs, konst, swap, alpha_cmp, tex, fog, fog_color;
+    GLint num_stages, stage, regs, konst, swap, alpha_cmp, tex, fog, fog_color, bump_str;
     GLint num_ind, iref, ind_ss, ind_mtx, ind_cmd, texsize;
 } g_u[PROG_COUNT];
 gfx::GfxConfig g_cfg;  // settings of the current frame
@@ -194,6 +197,7 @@ uniform uint u_ind_cmd[16];
 uniform vec2 u_texsize[8];  // GX size of each texmap (texel units of indirect offsets)
 uniform uvec4 u_fog;  // A (float bits), C (float bits), B magnitude, B shift | proj << 5 | fsel << 6
 uniform vec4 u_fog_color;
+uniform float u_bump_str;
 
 vec4 swizzle(vec4 c, uvec4 s) {
     if (s == uvec4(0u, 1u, 2u, 3u)) return c;
@@ -394,6 +398,16 @@ void main() {
     bool pass = logic == 0u ? (t0 && t1) : logic == 1u ? (t0 || t1) : logic == 2u ? (t0 != t1) : (t0 == t1);
     if (!pass) discard;
 #endif
+    if (u_bump_str > 0.0) {
+        float bump_fade = 1.0 - smoothstep(0.75, 0.95, gl_FragCoord.z);
+        if (bump_fade > 0.01) {
+            float b_eff = u_bump_str * bump_fade;
+            float lum = dot(outc.rgb, vec3(0.299, 0.587, 0.114));
+            vec3 bn = normalize(vec3(-dFdx(lum) * 4.0 * b_eff, -dFdy(lum) * 4.0 * b_eff, 1.0));
+            float blit_l = dot(bn, normalize(vec3(0.35, 0.75, 0.55)));
+            outc.rgb *= clamp(mix(1.0, blit_l * 1.12, b_eff * 0.45), 0.86, 1.14);
+        }
+    }
 #ifndef NO_FOG
     uint fsel = (u_fog.w >> 6) & 7u;
     if (fsel != 0u) {  // GX fog, as Dolphin computes it from the 24-bit depth
@@ -440,6 +454,7 @@ uniform uint u_alpha_cmp;
 uniform sampler2D u_tex0;
 uniform uvec4 u_fog;
 uniform vec4 u_fog_color;
+uniform float u_bump_str;
 
 vec3 konst_rgb(uint sel) {
     if (sel <= 7u) return vec3(float(8u - sel) / 8.0);
@@ -532,6 +547,16 @@ void main() {
     bool pass = logic == 0u ? (t0 && t1) : logic == 1u ? (t0 || t1) : logic == 2u ? (t0 != t1) : (t0 == t1);
     if (!pass) discard;
 #endif
+    if (u_bump_str > 0.0) {
+        float bump_fade = 1.0 - smoothstep(0.75, 0.95, gl_FragCoord.z);
+        if (bump_fade > 0.01) {
+            float b_eff = u_bump_str * bump_fade;
+            float lum = dot(outc.rgb, vec3(0.299, 0.587, 0.114));
+            vec3 bn = normalize(vec3(-dFdx(lum) * 4.0 * b_eff, -dFdy(lum) * 4.0 * b_eff, 1.0));
+            float blit_l = dot(bn, normalize(vec3(0.35, 0.75, 0.55)));
+            outc.rgb *= clamp(mix(1.0, blit_l * 1.12, b_eff * 0.45), 0.86, 1.14);
+        }
+    }
 #ifndef NO_FOG
     uint fsel = (u_fog.w >> 6) & 7u;
     if (fsel != 0u) {
@@ -587,6 +612,7 @@ uniform uint u_alpha_cmp;
 uniform sampler2D u_tex[2];
 uniform uvec4 u_fog;
 uniform vec4 u_fog_color;
+uniform float u_bump_str;
 
 vec3 konst_rgb(uint sel) {
     if (sel <= 7u) return vec3(float(8u - sel) / 8.0);
@@ -694,6 +720,16 @@ void main() {
     bool pass = logic == 0u ? (t0 && t1) : logic == 1u ? (t0 || t1) : logic == 2u ? (t0 != t1) : (t0 == t1);
     if (!pass) discard;
 #endif
+    if (u_bump_str > 0.0) {
+        float bump_fade = 1.0 - smoothstep(0.75, 0.95, gl_FragCoord.z);
+        if (bump_fade > 0.01) {
+            float b_eff = u_bump_str * bump_fade;
+            float lum = dot(outc.rgb, vec3(0.299, 0.587, 0.114));
+            vec3 bn = normalize(vec3(-dFdx(lum) * 4.0 * b_eff, -dFdy(lum) * 4.0 * b_eff, 1.0));
+            float blit_l = dot(bn, normalize(vec3(0.35, 0.75, 0.55)));
+            outc.rgb *= clamp(mix(1.0, blit_l * 1.12, b_eff * 0.45), 0.86, 1.14);
+        }
+    }
 #ifndef NO_FOG
     uint fsel = (u_fog.w >> 6) & 7u;
     if (fsel != 0u) {
@@ -729,14 +765,17 @@ GLuint compile(GLenum type, const char* src) {
 
 template <typename T>
 bool load_sym(T& fn, const char* name) {
-    fn = reinterpret_cast<T>(dlsym(sdl.lib, name));
+    fn = sdl.lib.sym<T>(name);
     return fn != nullptr;
 }
 
 bool create_context() {
+#ifdef _WIN32
+    _putenv_s("SDL_NO_SIGNAL_HANDLERS", "1");
+#else
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);  // keep SIGINT/SIGTERM fatal
-    sdl.lib = dlopen("libSDL2-2.0.so.0", RTLD_NOW);
-    if (!sdl.lib) return false;
+#endif
+    if (!sdl.lib.open_sdl2()) return false;
     bool ok = load_sym(sdl.Init, "SDL_Init") && load_sym(sdl.CreateWindow, "SDL_CreateWindow") &&
               load_sym(sdl.GL_SetAttribute, "SDL_GL_SetAttribute") &&
               load_sym(sdl.GL_CreateContext, "SDL_GL_CreateContext") &&
@@ -1722,12 +1761,14 @@ void apply_sampler(const TexBinding& tb, const BoundTexture& bt) {
     GLint minf = min_linear ? GL_LINEAR : GL_NEAREST;
     float min_lod = 0.0f, max_lod = 1000.0f, bias = 0.0f;
     if (bt.levels > 1) {
-        if (mip == 1) minf = min_linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+        if (g_cfg.anisotropy > 0) minf = GL_LINEAR_MIPMAP_LINEAR;
+        else if (mip == 1) minf = min_linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
         else minf = min_linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
         min_lod = float(tb.mode1 & 0xFF) / 16.0f;
         max_lod = float((tb.mode1 >> 8) & 0xFF) / 16.0f;
         bias = float(int8_t((tb.mode0 >> 9) & 0xFF)) / 32.0f;
-    } else if (bt.generated && min_linear) {
+        if (g_cfg.anisotropy > 0) bias = std::min(bias, 0.0f);
+    } else if (bt.generated) {
         minf = GL_LINEAR_MIPMAP_LINEAR;
     }
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf);
@@ -1818,7 +1859,9 @@ void create_efb(int scale, int samples) {
     scale = std::clamp(scale, 1, 8);
     const int w = kEfbWidth * scale, h = kEfbHeight * scale;
     const bool need_depth_tex = (samples <= 1) || post::needs_depth(g_cfg);
-    const GLuint color = make_texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    const bool hdr = (g_cfg.hdr_pipeline != 0);
+    const GLuint color = make_texture(w, h, hdr ? GL_RGBA16F : GL_RGBA8, GL_RGBA, hdr ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE);
+    const GLuint hud_color = make_texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
     const GLuint depth = need_depth_tex ? make_texture(w, h, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT) : 0;
     if (depth) {
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1838,9 +1881,10 @@ void create_efb(int scale, int samples) {
             gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
         }
         gl.DeleteTextures(1, &g_efb_color);
+        if (g_hud_color) gl.DeleteTextures(1, &g_hud_color);
         if (g_efb_depth) gl.DeleteTextures(1, &g_efb_depth);
         std::cout << "[GX] EFB x" << g_scale << " MSAA " << g_samples << " -> x" << scale << " (" << w << "x" << h
-                  << ") MSAA " << samples << "\n";
+                  << ") MSAA " << samples << (hdr ? " HDR16F" : "") << "\n";
     }
     if (g_ms_color) {
         gl.DeleteRenderbuffers(1, &g_ms_color);
@@ -1848,9 +1892,17 @@ void create_efb(int scale, int samples) {
         g_ms_color = g_ms_depth = 0;
     }
     g_efb_color = color;
+    g_hud_color = hud_color;
     g_efb_depth = depth;
+    g_efb_hdr = hdr;
     g_scale = scale;
     g_samples = samples;
+    if (!g_hud_fbo) gl.GenFramebuffers(1, &g_hud_fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, g_hud_fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hud_color, 0);
+    gl.ColorMask(1, 1, 1, 1);
+    gl.ClearColor(0, 0, 0, 0);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g_resolve_fbo);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
@@ -1858,7 +1910,7 @@ void create_efb(int scale, int samples) {
     if (samples > 1) {
         gl.GenRenderbuffers(1, &g_ms_color);
         gl.BindRenderbuffer(GL_RENDERBUFFER, g_ms_color);
-        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, w, h);
+        gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, hdr ? GL_RGBA16F : GL_RGBA8, w, h);
         gl.GenRenderbuffers(1, &g_ms_depth);
         gl.BindRenderbuffer(GL_RENDERBUFFER, g_ms_depth);
         gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, w, h);
@@ -1928,6 +1980,7 @@ bool init() {
         out.ind_cmd = (mode != 0) ? -1 : gl.GetUniformLocation(prog, "u_ind_cmd");
         out.texsize = (mode != 0) ? -1 : gl.GetUniformLocation(prog, "u_texsize");
         out.fog_color = gl.GetUniformLocation(prog, "u_fog_color");
+        out.bump_str = gl.GetUniformLocation(prog, "u_bump_str");
         gl.UseProgram(prog);
         if (mode == 1) {
             gl.Uniform1i(out.tex, 0);
@@ -2197,6 +2250,7 @@ bool same_tex(const TexBinding& a, const TexBinding& b) {
 
 bool same_state(const DrawState& a, const DrawState& b) {
     if (a.state_gen != 0 && a.state_gen == b.state_gen) return true;
+    if (a.is_hud_2d != b.is_hud_2d) return false;
     if (!same_tex(a.tex[0], b.tex[0]) || a.blend != b.blend || a.zmode != b.zmode || a.num_stages != b.num_stages ||
         a.alpha_compare != b.alpha_compare || a.cull != b.cull || a.num_ind != b.num_ind)
         return false;
@@ -2468,7 +2522,32 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
             pu.ind_valid = true;
         }
     }
+    if (cur_u.bump_str >= 0) {
+        const float bstr = (!st.is_hud_2d && g_cfg.bump_mapping && g_cfg.bump_strength > 0)
+                               ? (float(g_cfg.bump_strength) / 100.0f)
+                               : 0.0f;
+        gl.Uniform1f(cur_u.bump_str, bstr);
+    }
     pu.valid = true;
+
+    const bool is_additive = (st.blend & 1u) && ((((st.blend >> 11) & 1u) != 0u) || (((st.blend >> 5) & 7u) == 1u));
+    const bool uses_efb_copy = (!g_efb_copies.empty() && st.tex[0].used &&
+                                g_efb_copies.find(0x80000000u | ((st.tex[0].image3 & 0x00FFFFFFu) << 5)) != g_efb_copies.end());
+    const bool route_hud = (g_cfg.hud_separate != 0 && st.is_hud_2d && !is_additive && !uses_efb_copy &&
+                            g_has_3d_draws && post::wanted(g_cfg) && g_hud_fbo != 0);
+    if (!st.is_hud_2d) g_has_3d_draws = true;
+    if (route_hud) {
+        gl.BindFramebuffer(GL_FRAMEBUFFER, g_hud_fbo);
+        if (!g_has_hud_draws) {
+            gl.Disable(GL_SCISSOR_TEST);
+            gl.ColorMask(1, 1, 1, 1);
+            gl.ClearColor(0, 0, 0, 0);
+            gl.Clear(GL_COLOR_BUFFER_BIT);
+            g_has_hud_draws = true;
+            g_gl_cache.blend = ~0u;
+            std::memset(g_gl_cache.scissor, 0xFF, sizeof(g_gl_cache.scissor));
+        }
+    }
 
     // PE state
     const uint32_t b = st.blend;
@@ -2483,6 +2562,14 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         }
         gl.ColorMask((b >> 3) & 1, (b >> 3) & 1, (b >> 3) & 1, (b >> 4) & 1);
         g_gl_cache.blend = b;
+    }
+    if (route_hud) {
+        gl.ColorMask(1, 1, 1, 1);
+        if ((b & 1) && ((b >> 11) & 1) == 0) {
+            gl.BlendFuncSeparate(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false),
+                                 GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
+        g_gl_cache.blend = ~0u;
     }
     if (fresh || g_gl_cache.zmode != st.zmode) {
         if (st.zmode & 1) {
@@ -2543,6 +2630,7 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         gl.DrawElements(GL_TRIANGLES, GLsizei(ni), GL_UNSIGNED_INT, reinterpret_cast<void*>(g_ebo_cursor * sizeof(uint32_t)));
         g_vbo_cursor += nv;
         g_ebo_cursor += ni;
+        if (route_hud) gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
         return;
     }
     if (!g_vbo_allocated[g_vbo_idx] || !g_ebo_allocated[g_vbo_idx] || nv > kVboCapacityVerts || ni > kEboCapacityIdx ||
@@ -2571,6 +2659,7 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
     gl.DrawElements(GL_TRIANGLES, GLsizei(ni), GL_UNSIGNED_INT, reinterpret_cast<void*>(g_ebo_cursor * sizeof(uint32_t)));
     g_vbo_cursor += nv;
     g_ebo_cursor += ni;
+    if (route_hud) gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
 }
 
 void load_tlut(WiiMemory& mem, uint32_t src_addr, uint32_t tmem_offset, uint32_t bytes) {
@@ -2595,9 +2684,10 @@ void apply_config() {
     g_cfg_version = v;
     const bool depth_now = post::needs_depth(g_cfg);
     const bool need_depth_now = (msaa_samples(g_cfg.msaa) <= 1) || depth_now;
+    const bool hdr_now = (g_cfg.hdr_pipeline != 0);
     const int target_scale = g_cfg.drs ? g_scale : g_cfg.efb_scale;
     if (g_cfg.efb_scale != old.efb_scale || target_scale != g_scale || msaa_samples(g_cfg.msaa) != g_samples ||
-        (need_depth_now && g_efb_depth == 0))
+        hdr_now != g_efb_hdr || (need_depth_now && g_efb_depth == 0))
         create_efb(g_cfg.efb_scale != old.efb_scale ? g_cfg.efb_scale : target_scale, msaa_samples(g_cfg.msaa));
     if (g_cfg.mipmaps != old.mipmaps || g_cfg.hd_textures != old.hd_textures || g_cfg.dump_textures != old.dump_textures ||
         g_cfg.ui_upscale != old.ui_upscale || g_cfg.controller_icons != old.controller_icons)
@@ -2643,6 +2733,9 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
             gl.ClearColor(0, 0, 0, 1);
             gl.Clear(GL_COLOR_BUFFER_BIT);
         }
+        static const auto g_t0 = std::chrono::steady_clock::now();
+        const float time_sec = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_t0).count();
+        const bool is_night = g_werehog.load(std::memory_order_relaxed);
         bool fg_active = false;
         if (post::wanted(g_cfg)) {
             size_t best = 0;
@@ -2654,8 +2747,12 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
             post::SceneDepth depth = g_proj_last;
             depth.tex = g_efb_depth;
             depth.valid = depth.valid && need_depth;
-            post::present(g_efb_color, kEfbWidth * g_scale, kEfbHeight * g_scale, depth, sx, sy, sw, sh, vx, vy, vw, vh, g_cfg);
+            post::present(g_efb_color, kEfbWidth * g_scale, kEfbHeight * g_scale, depth, sx, sy, sw, sh, vx, vy, vw, vh, g_cfg,
+                          time_sec, is_night);
             fg_active = (g_cfg.frame_gen != 0);
+            if (!fg_active && g_has_hud_draws) {
+                post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh);
+            }
         } else {
             gl.BlitFramebuffer(sx, sy, sx + sw, sy + sh, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         }
@@ -2681,6 +2778,9 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         ui::update();
 
         if (fg_active && post::present_interpolated(vx, vy, vw, vh, g_cfg)) {
+            if (g_has_hud_draws) {
+                post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh);
+            }
             ui::draw(dw, dh);
             sdl.GL_SwapWindow(g_window);
             ++g_presented_frames;
@@ -2698,7 +2798,14 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
                 gl.Clear(GL_COLOR_BUFFER_BIT);
             }
             post::present_final(vx, vy, vw, vh);
+            if (g_has_hud_draws) {
+                post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh);
+            }
+        } else if (fg_active && g_has_hud_draws) {
+            post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh);
         }
+        g_has_3d_draws = false;
+        g_has_hud_draws = false;
 
         const bool snap = g_screenshot_req.exchange(false, std::memory_order_relaxed);
         if (snap && freecam::active()) save_screenshot(dw, dh);

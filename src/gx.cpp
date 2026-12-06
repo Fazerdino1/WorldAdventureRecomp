@@ -1,6 +1,7 @@
 #include "gx.hpp"
 
 #include "gx_gl.hpp"
+#include "gx_post.hpp"
 #include "logger.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
@@ -907,6 +908,7 @@ const gxgl::DrawState& draw_state() {
     st.scissor[1] = int(g_bp[0x20] & 0x7FF) - yoff;
     st.scissor[2] = int((g_bp[0x21] >> 12) & 0x7FF) - xoff + 1;
     st.scissor[3] = int(g_bp[0x21] & 0x7FF) - yoff + 1;
+    st.is_hud_2d = (g_xf[0x1026] == 1) && (((g_bp[0x40] >> 4) & 1) == 0);
     g_bp_dirty = false;
     return st;
 }
@@ -1070,7 +1072,7 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
             expand_lines_points(prim, in.data(), count, *batch, idx_batch);
         }
         const size_t added = idx_batch->size() - start_idx;
-        if (added > 0 && gxgl::config().ssao && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
+        if (added > 0 && post::needs_depth(gxgl::config()) && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
             gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
                                   xf_float(0x101F), added);
         return;
@@ -1202,7 +1204,7 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
         for (int k = 0; k < 8; ++k)
             if (st.tex[k].used) std::printf("     tex%d image0 %06X mode0 %06X\n", k, st.tex[k].image0, st.tex[k].mode0);
     }
-    if (!tris.empty() && gxgl::config().ssao && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
+    if (!tris.empty() && post::needs_depth(gxgl::config()) && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
         gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
                               xf_float(0x101F), tris.size());
     if (!tris.empty()) gxgl::draw_triangles(mem, draw_state(), tris);

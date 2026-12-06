@@ -23,7 +23,10 @@ bool needs_depth(const gfx::GfxConfig& cfg);
 /// auto-exposure / ACES / gamma / saturation, FSR 1.0, TAA/SMAA/FXAA, Motion Blur, CAS, and Frame Gen.
 /// Runs on the thread that owns the GL context.
 void present(unsigned src_tex, int efb_w, int efb_h, const SceneDepth& depth, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
-             const gfx::GfxConfig& cfg);
+             const gfx::GfxConfig& cfg, float time_sec = 0.0f, bool is_night = false);
+
+/// Alpha-blends the separated 2D HUD/UI layer on top of FBO 0 after all 3D post-effects.
+void composite_hud(unsigned hud_tex, int efb_w, int efb_h, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh);
 
 /// When Frame Generation is active and a previous frame is available, draws the Optical Flow
 /// interpolated intermediate frame (t = 0.5) to FBO 0 in (vx, vy, vw, vh) and returns true.

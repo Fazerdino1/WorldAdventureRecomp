@@ -30,3 +30,14 @@ textures/*
 !textures/xbox/
 !textures/ps/
 gemini.md
+
+# Compiled release packages (kept locally only)
+dist/
+dist-win/
+build-win/
+*.rpm
+*.deb
+*.AppImage
+*.exe
+*.tar.gz
+tools/nodtool.exe

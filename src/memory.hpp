@@ -8,8 +8,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace swa {
@@ -76,6 +83,45 @@ public:
     static constexpr uint32_t MMIO2_SIZE = 0x00810000u;
 
     WiiMemory() {
+#ifdef _WIN32
+        // Windows 10 1803+: VirtualAlloc2 (MEM_RESERVE_PLACEHOLDER) + MapViewOfFile3 (MEM_REPLACE_PLACEHOLDER)
+        // Loaded dynamically from kernelbase.dll so MinGW-w64 builds cleanly without extra import libs.
+        using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+        using FnMapViewOfFile3 = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+        HMODULE kb = ::GetModuleHandleA("kernelbase.dll");
+        auto pVirtualAlloc2 = kb ? reinterpret_cast<FnVirtualAlloc2>(::GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
+        auto pMapViewOfFile3 = kb ? reinterpret_cast<FnMapViewOfFile3>(::GetProcAddress(kb, "MapViewOfFile3")) : nullptr;
+        if (!pVirtualAlloc2 || !pMapViewOfFile3) std::abort();
+
+        constexpr ULONG kReservePlaceholder = 0x00040000u;   // MEM_RESERVE_PLACEHOLDER
+        constexpr ULONG kPreservePlaceholder = 0x00000002u;  // MEM_PRESERVE_PLACEHOLDER
+        constexpr ULONG kReplacePlaceholder = 0x00004000u;   // MEM_REPLACE_PLACEHOLDER
+
+        void* region = pVirtualAlloc2(nullptr, nullptr, 0x100000000ULL,
+                                      MEM_RESERVE | kReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
+        if (!region) std::abort();
+        base_ = static_cast<uint8_t*>(region);
+
+        auto split_and_map = [&](HANDLE mapping, uint32_t offset, uint32_t size) {
+            if (!::VirtualFree(base_ + offset, size, MEM_RELEASE | kPreservePlaceholder)) std::abort();
+            if (!pMapViewOfFile3(mapping, nullptr, base_ + offset, 0, size,
+                                 kReplacePlaceholder, PAGE_READWRITE, nullptr, 0))
+                std::abort();
+        };
+
+        map1_ = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, MEM1_SIZE, nullptr);
+        map2_ = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, MEM2_SIZE, nullptr);
+        if (!map1_ || !map2_) std::abort();
+        split_and_map(map1_, MEM1_BASE, MEM1_SIZE);
+        split_and_map(map1_, UNCACHED1_BASE, MEM1_SIZE);
+        split_and_map(map2_, MEM2_BASE, MEM2_SIZE);
+        split_and_map(map2_, UNCACHED2_BASE, MEM2_SIZE);
+        m1_ = base_ + MEM1_BASE;
+        m2_ = base_ + MEM2_BASE;
+        mmio1_ = static_cast<uint8_t*>(::VirtualAlloc(nullptr, MMIO1_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        mmio2_ = static_cast<uint8_t*>(::VirtualAlloc(nullptr, MMIO2_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!mmio1_ || !mmio2_) std::abort();
+#else
         void* region = ::mmap(nullptr, 0x100000000ULL, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (region == MAP_FAILED) std::abort();
         base_ = static_cast<uint8_t*>(region);
@@ -93,14 +139,29 @@ public:
         mmio1_ = static_cast<uint8_t*>(::mmap(nullptr, MMIO1_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         mmio2_ = static_cast<uint8_t*>(::mmap(nullptr, MMIO2_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         if (mmio1_ == MAP_FAILED || mmio2_ == MAP_FAILED) std::abort();
+#endif
     }
 
     ~WiiMemory() {
+#ifdef _WIN32
+        if (mmio1_) ::VirtualFree(mmio1_, 0, MEM_RELEASE);
+        if (mmio2_) ::VirtualFree(mmio2_, 0, MEM_RELEASE);
+        if (base_) {
+            ::UnmapViewOfFile(base_ + MEM1_BASE);
+            ::UnmapViewOfFile(base_ + UNCACHED1_BASE);
+            ::UnmapViewOfFile(base_ + MEM2_BASE);
+            ::UnmapViewOfFile(base_ + UNCACHED2_BASE);
+            ::VirtualFree(base_, 0, MEM_RELEASE);
+        }
+        if (map1_) ::CloseHandle(map1_);
+        if (map2_) ::CloseHandle(map2_);
+#else
         if (mmio1_ && mmio1_ != MAP_FAILED) ::munmap(mmio1_, MMIO1_SIZE);
         if (mmio2_ && mmio2_ != MAP_FAILED) ::munmap(mmio2_, MMIO2_SIZE);
         if (base_) ::munmap(base_, 0x100000000ULL);
         if (memfd1_ >= 0) ::close(memfd1_);
         if (memfd2_ >= 0) ::close(memfd2_);
+#endif
     }
 
     WiiMemory(const WiiMemory&) = delete;
@@ -352,8 +413,13 @@ private:
     uint8_t* m2_ = nullptr;
     uint8_t* mmio1_ = nullptr;
     uint8_t* mmio2_ = nullptr;
+#ifdef _WIN32
+    HANDLE map1_ = nullptr;
+    HANDLE map2_ = nullptr;
+#else
     int memfd1_ = -1;
     int memfd2_ = -1;
+#endif
 };
 
 }  // namespace swa

@@ -1,0 +1,77 @@
+name: Build Windows & Linux Packages
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libfreetype-dev libpng-dev libsdl2-dev rpm dpkg-dev fuse libfuse2 wget
+
+      - name: Download appimagetool
+        run: |
+          wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage -O /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: Build & Package (.tar.gz, .deb, .rpm, .AppImage)
+        run: |
+          chmod +x tools/nodtool scripts/package_linux.sh
+          ./scripts/package_linux.sh
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-unleashed-wii-recompiled-linux
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-curl
+
+      - name: Configure & Build Windows .exe
+        shell: msys2 {0}
+        run: |
+          cmake -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win -j$(nproc)
+          mkdir -p dist-win/tools dist-win/assets
+          cp build-win/SonicUnleashedWiiRecompiled.exe dist-win/
+          cp -r assets/installer dist-win/assets/installer
+          cp /mingw64/bin/SDL2.dll /mingw64/bin/libfreetype-6.dll /mingw64/bin/libpng16-16.dll /mingw64/bin/zlib1.dll /mingw64/bin/libbz2-1.dll /mingw64/bin/libbrotlidec.dll /mingw64/bin/libbrotlicommon.dll /mingw64/bin/libharfbuzz-0.dll /mingw64/bin/libglib-2.0-0.dll /mingw64/bin/libintl-8.dll /mingw64/bin/libiconv-2.dll /mingw64/bin/libpcre2-8-0.dll /mingw64/bin/libgraphite2.dll /mingw64/bin/libstdc++-6.dll /mingw64/bin/libgcc_s_seh-1.dll /mingw64/bin/libwinpthread-1.dll dist-win/ || true
+          # Download Windows nodtool release if not bundled
+          if [ ! -f tools/nodtool.exe ]; then
+            curl -sL https://github.com/AxioDL/nod/releases/latest/download/nodtool-windows-x86_64.exe -o dist-win/tools/nodtool.exe || true
+          else
+            cp tools/nodtool.exe dist-win/tools/nodtool.exe
+          fi
+
+      - name: Upload Windows .exe bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-unleashed-wii-recompiled-windows-x64
+          path: dist-win/*

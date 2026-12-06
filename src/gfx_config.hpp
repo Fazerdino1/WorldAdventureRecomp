@@ -12,37 +12,46 @@ struct GfxConfig {
     // GX fidelity
     int fog = 1;           // BP 0xEE-0xF2 fog
     int lines_points = 1;  // GX_LINES / GX_LINESTRIP / GX_POINTS expanded to quads
-    int mipmaps = 1;       // 0 base level only, 1 the game's mip levels, 2 + generated for textures without
+    int mipmaps = 2;       // 0 base level only, 1 the game's mip levels, 2 + generated for textures without
     int cull = 0;          // GENMODE culling on the CPU: 0 off, 1 on, 2 on with flipped winding (experimental)
     int near_clip = 0;     // 0 depth clamp (geometry before the near plane kept), 1 clipped as on hardware
     int indirect = 1;      // GX indirect texture stages (water, heat haze, glass distortion)
     // HD
+    int preset = 0;        // 0 = Default (HD), 1 = Performance, 2 = Balanced, 3 = Ultra HD, 4 = Wii Native, 5 = Custom
     int efb_scale = 3;     // internal resolution multiplier of the 640x528 EFB
     int aspect_ratio = 2;  // 0 = 4:3, 1 = 16:9, 2 = Fill Window (native 16:9, zero bars)
-    int fullscreen = 0;    // 0 = Windowed, 1 = Fullscreen (F11 / Alt+Enter)
+    int fullscreen = 1;    // 0 = Windowed, 1 = Fullscreen (F11 / Alt+Enter)
     int vsync = 0;         // 0 = Off, 1 = On
     int show_fps = 0;      // 0 = Off, 1 = Top-Left, 2 = Top-Right
-    int msaa = 0;          // 0 off, 1 2x, 2 4x, 3 8x
-    int anisotropy = 0;  // 0 off, 1 2x, 2 4x, 3 8x, 4 16x
-    int fxaa = 0;
+    int msaa = 3;          // 0 off, 1 2x, 2 4x, 3 8x
+    int anisotropy = 4;  // 0 off, 1 2x, 2 4x, 3 8x, 4 16x
+    int fxaa = 1;
     int upscaler = 0;      // 0 = Off, 1 = AMD FSR 1.0
-    int aa_mode = 0;       // 0 = Off, 1 = FXAA, 2 = SMAA, 3 = TAA, 4 = TAA + SMAA
-    int frame_gen = 0;     // 0 = Off, 1 = On (2x -> 120 FPS Optical Flow)
-    int low_latency = 0;   // 0 = Off, 1 = On (GPU fence pacing)
+    int aa_mode = 1;       // 0 = Off, 1 = FXAA, 2 = SMAA, 3 = TAA, 4 = TAA + SMAA
+    int frame_gen = 1;     // 0 = Off, 1 = On (2x -> 120 FPS Optical Flow)
+    int low_latency = 1;   // 0 = Off, 1 = On (GPU fence pacing)
     int drs = 0;           // 0 = Off, 1 = On (Dynamic Resolution Scaling)
+    int hud_separate = 0;  // 0 = Off, 1 = On (exclude 2D HUD from 3D post-FX)
+    int bump_mapping = 1;  // 0 = Off, 1 = On (procedural micro-normal relief)
+    int bump_strength = 100; // percent (0..100)
     int ui_upscale = 2;    // 0 = Off, 1 = Super-xBR 2x, 2 = Super-xBR 4x
     int hd_textures = 1;   // textures/<hash>.png replaces the game texture
     int dump_textures = 0; // writes textures/dump/<hash>.png for every new texture
     // Post-processing
-    int hdr_pipeline = 0;  // 0 = Off, 1 = On (RGBA16F)
-    int auto_exposure = 0; // 0 = Off, 1 = On
-    int sharpness = 30;        // AMD FidelityFX CAS percent (0..100)
+    int hdr_pipeline = 1;  // 0 = Off, 1 = On (RGBA16F)
+    int auto_exposure = 1; // 0 = Off, 1 = On
+    int sharpness = 100;       // AMD FidelityFX CAS percent (0..100)
     int bloom = 0;
     int bloom_strength = 60;   // percent
     int bloom_threshold = 70;  // percent of full brightness
-    int ssao = 0;
+    int ssao = 1;
     int ssao_strength = 100;  // percent
-    int motion_blur = 0;          // 0 = Off, 1 = On (Optical Flow)
+    int contact_shadows = 1;  // 0 = Off, 1 = On (GTAO directional contact shadows)
+    int ssgi = 1;             // 0 = Off, 1 = On (Screen-Space Global Illumination)
+    int ssgi_strength = 60;   // percent (0..100)
+    int rim_light = 1;        // 0 = Off, 1 = On (Hedgehog Engine Rim + Fresnel)
+    int rim_light_strength = 50; // percent (0..100)
+    int motion_blur = 1;          // 0 = Off, 1 = On (Optical Flow)
     int motion_blur_strength = 50; // percent (0..100)
     int dof = 0;                  // 0 = Off, 1 = On (Bokeh)
     int dof_focus = 35;           // 1..100
@@ -51,9 +60,15 @@ struct GfxConfig {
     int god_rays_strength = 50;   // percent (0..100)
     int ssr = 0;                  // 0 = Off, 1 = On
     int ssr_strength = 50;        // percent (0..100)
+    int hd_water = 0;             // 0 = Off, 1 = On (animated ripples & caustics)
+    int hd_grade = 0;             // 0 = Off, 1 = Day Vibrant, 2 = Night Cinematic, 3 = Auto
+    int atmos_fog = 0;            // 0 = Off, 1 = On (atmospheric scattering fog)
+    int atmos_fog_strength = 40;  // percent (0..100)
+    int lens_flare = 0;           // 0 = Off, 1 = On (anamorphic sun flare)
+    int chroma_aberration = 0;    // 0 = Off, 1 = On (edge chromatic aberration)
     int radial_blur = 0;
     int radial_strength = 50;  // percent
-    int tonemap = 0;      // 0 off, 1 ACES
+    int tonemap = 1;      // 0 off, 1 ACES
     int exposure = 100;   // percent
     int gamma = 100;      // percent (100 = unchanged)
     int saturation = 100; // percent

@@ -1,6 +1,5 @@
 #include "video_sdl.hpp"
 
-#include <dlfcn.h>
 #include <iostream>
 
 namespace swa {
@@ -32,15 +31,14 @@ using FnPollEvent = int (*)(void*);
 SdlVideo::~SdlVideo() { shutdown(); }
 
 bool SdlVideo::init(const std::string& title, int width, int height) {
-    lib_ = dlopen("libSDL2-2.0.so.0", RTLD_LAZY);
-    if (!lib_) {
-        std::cerr << "[SDL2] libSDL2-2.0.so.0 not available: " << dlerror() << "\n";
+    if (!lib_.open_sdl2()) {
+        std::cerr << "[SDL2] SDL2 runtime library not available\n";
         return false;
     }
-    auto sdl_init = reinterpret_cast<FnInit>(dlsym(lib_, "SDL_Init"));
-    auto create_win = reinterpret_cast<FnCreateWindow>(dlsym(lib_, "SDL_CreateWindow"));
-    auto create_ren = reinterpret_cast<FnCreateRenderer>(dlsym(lib_, "SDL_CreateRenderer"));
-    auto create_tex = reinterpret_cast<FnCreateTexture>(dlsym(lib_, "SDL_CreateTexture"));
+    auto sdl_init = lib_.sym<FnInit>("SDL_Init");
+    auto create_win = lib_.sym<FnCreateWindow>("SDL_CreateWindow");
+    auto create_ren = lib_.sym<FnCreateRenderer>("SDL_CreateRenderer");
+    auto create_tex = lib_.sym<FnCreateTexture>("SDL_CreateTexture");
     if (!sdl_init || !create_win || !create_ren || !create_tex) {
         std::cerr << "[SDL2] Missing required symbols\n";
         shutdown();
@@ -71,21 +69,20 @@ bool SdlVideo::init(const std::string& title, int width, int height) {
 
 void SdlVideo::shutdown() {
     if (lib_) {
-        if (texture_) reinterpret_cast<FnDestroyTexture>(dlsym(lib_, "SDL_DestroyTexture"))(texture_);
-        if (renderer_) reinterpret_cast<FnDestroyRenderer>(dlsym(lib_, "SDL_DestroyRenderer"))(renderer_);
-        if (window_) reinterpret_cast<FnDestroyWindow>(dlsym(lib_, "SDL_DestroyWindow"))(window_);
-        if (auto q = reinterpret_cast<FnQuit>(dlsym(lib_, "SDL_Quit"))) q();
-        dlclose(lib_);
+        if (texture_) lib_.sym<FnDestroyTexture>("SDL_DestroyTexture")(texture_);
+        if (renderer_) lib_.sym<FnDestroyRenderer>("SDL_DestroyRenderer")(renderer_);
+        if (window_) lib_.sym<FnDestroyWindow>("SDL_DestroyWindow")(window_);
+        if (auto q = lib_.sym<FnQuit>("SDL_Quit")) q();
+        lib_.close();
     }
     texture_ = nullptr;
     renderer_ = nullptr;
     window_ = nullptr;
-    lib_ = nullptr;
 }
 
 bool SdlVideo::poll_events() {
     if (!lib_ || !window_) return false;
-    auto poll = reinterpret_cast<FnPollEvent>(dlsym(lib_, "SDL_PollEvent"));
+    auto poll = lib_.sym<FnPollEvent>("SDL_PollEvent");
     if (!poll) return true;
     alignas(16) uint8_t ev[64]{};
     while (poll(ev)) {
@@ -98,10 +95,10 @@ bool SdlVideo::poll_events() {
 void SdlVideo::present_argb8888(const uint32_t* pixels, int width, int height) {
     if (!lib_ || !texture_ || !renderer_) return;
     if (width != tex_w_ || height != tex_h_) return;
-    auto upd = reinterpret_cast<FnUpdateTexture>(dlsym(lib_, "SDL_UpdateTexture"));
-    auto clr = reinterpret_cast<FnRenderClear>(dlsym(lib_, "SDL_RenderClear"));
-    auto cpy = reinterpret_cast<FnRenderCopy>(dlsym(lib_, "SDL_RenderCopy"));
-    auto prs = reinterpret_cast<FnRenderPresent>(dlsym(lib_, "SDL_RenderPresent"));
+    auto upd = lib_.sym<FnUpdateTexture>("SDL_UpdateTexture");
+    auto clr = lib_.sym<FnRenderClear>("SDL_RenderClear");
+    auto cpy = lib_.sym<FnRenderCopy>("SDL_RenderCopy");
+    auto prs = lib_.sym<FnRenderPresent>("SDL_RenderPresent");
     if (upd && clr && cpy && prs) {
         upd(texture_, nullptr, pixels, width * 4);
         clr(renderer_);
