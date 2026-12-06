@@ -1,5 +1,6 @@
 #include "ax_hle.hpp"
 
+#include "gfx_config.hpp"
 #include "gx_gl.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
@@ -212,6 +213,10 @@ struct Voice {
 void dsp_frame(WiiMemory& mem) {
     std::array<int32_t, kSamplesPerFrame> mix_l{};
     std::array<int32_t, kSamplesPerFrame> mix_r{};
+    const gfx::GfxConfig acfg = gfx::get();
+    const int32_t master_q = std::clamp(acfg.vol_master, 0, 100);
+    const int32_t music_q = std::clamp(acfg.vol_music, 0, 100);
+    const int32_t sfx_q = std::clamp(acfg.vol_sfx, 0, 100);
     for (uint32_t v = 0; v < kNumVoices; ++v) {
         const uint32_t pb = kPBArray + v * kPBSize;
         if (mem.read16(pb + PB_RUNNING) != 1) continue;
@@ -227,7 +232,10 @@ void dsp_frame(WiiMemory& mem) {
         int16_t last = int16_t(mem.read16(pb + PB_LAST_SAMPLES + 6));
         uint32_t vol = mem.read16(pb + PB_VOL);
         const int16_t vol_delta = int16_t(mem.read16(pb + PB_VOL_DELTA));
-        const int32_t main_l = mem.read16(pb + PB_MIX_MAIN_L), main_r = mem.read16(pb + PB_MIX_MAIN_R);
+        const bool is_music = voice.stream || (voice.format == FMT_PCM16);
+        const int32_t vgain = (master_q * (is_music ? music_q : sfx_q)) / 100;
+        const int32_t main_l = (int32_t(mem.read16(pb + PB_MIX_MAIN_L)) * vgain) / 100;
+        const int32_t main_r = (int32_t(mem.read16(pb + PB_MIX_MAIN_R)) * vgain) / 100;
         const auto run_fmt = [&](auto&& next_fn) {
             for (uint32_t i = 0; i < kSamplesPerFrame && voice.running; ++i) {
                 frac += ratio;

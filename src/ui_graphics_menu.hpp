@@ -13,6 +13,12 @@ namespace swa::ui {
 
 /// SDL key press (scancode) seen by gxgl::pump_events.
 void on_key(int scancode, bool repeat);
+/// Mouse click / wheel for menu navigation.
+void on_mouse_click(int x, int y, int button);
+void on_mouse_wheel(int dy);
+/// Keyboard rebind capture state.
+bool is_rebinding();
+void on_rebind_key(int scancode);
 /// Once per presented frame: gamepad navigation, toggle combo, input release tracking.
 void update();
 /// Draws the menu (or the startup hint) over the presented frame; dw x dh is the window drawable.

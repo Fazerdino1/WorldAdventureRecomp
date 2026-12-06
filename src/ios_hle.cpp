@@ -1,5 +1,6 @@
 #include "ios_hle.hpp"
 
+#include "discord_rpc.hpp"
 #include "gx_gl.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
@@ -173,6 +174,7 @@ private:
         if (!ec) extents_.push_back({off, size, path});
     }
     std::ifstream& open(const std::string& path) {
+        gxgl::note_loading_io();
         ++open_tick_;
         size_t lru = 0;
         for (size_t i = 0; i < open_cache_.size(); ++i) {
@@ -183,10 +185,13 @@ private:
             if (open_cache_[i].used < open_cache_[lru].used) lru = i;
         }
         // The stage folder tells which character is played: stage0xx day (Sonic), stage1xx night (Werehog)
+        discord::note_archive(path);
         if (const size_t at = path.find("/load_main_game/stage"); at != std::string::npos && at + 21 < path.size())
             gxgl::set_werehog(path[at + 21] == '1', path.substr(at + 16));
         auto& slot = open_cache_[lru];
         slot.stream.close();
+        if (slot.buf.empty()) slot.buf.resize(65536);
+        slot.stream.rdbuf()->pubsetbuf(slot.buf.data(), std::streamsize(slot.buf.size()));
         slot.stream.open(path, std::ios::binary);
         slot.path = path;
         slot.used = open_tick_;
@@ -196,13 +201,14 @@ private:
     struct OpenSlot {
         std::string path;
         std::ifstream stream;
+        std::vector<char> buf;
         uint64_t used = 0;
     };
 
     std::string dir_;
     std::vector<uint8_t> boot_, tmd_;
     std::vector<Extent> extents_;
-    std::array<OpenSlot, 8> open_cache_{};
+    std::array<OpenSlot, 32> open_cache_{};
     uint64_t open_tick_ = 0;
 };
 
@@ -214,6 +220,7 @@ struct DiDevice : Device {
         (void)cmd;
         switch (op) {
             case 0x71: {  // Read: len, offset >> 2
+                gxgl::note_loading_io();
                 const uint32_t len = mem.read32(in + 4u);
                 const uint64_t off = uint64_t(mem.read32(in + 8u)) << 2;
                 uint8_t* dst = mem.translate(out, len);

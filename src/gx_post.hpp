@@ -15,10 +15,22 @@ struct SceneDepth {
 /// True when the presented image goes through the post-processing chain (else it is a plain blit).
 bool wanted(const gfx::GfxConfig& cfg);
 
+/// True when the depth buffer is needed by any enabled post-processing effect (SSAO, DoF, God Rays, SSR).
+bool needs_depth(const gfx::GfxConfig& cfg);
+
 /// Presents the rectangle (sx, sy, sw, sh) of `src_tex` (size efb_w x efb_h, GL pixels, bottom-up)
-/// into the viewport (vx, vy, vw, vh) of the window: SSAO, bloom, radial blur, exposure / ACES / gamma /
-/// saturation, then FXAA at window resolution. Runs on the thread that owns the GL context.
+/// into the viewport (vx, vy, vw, vh) of the window: DoF, SSR, SSAO, bloom, God Rays, radial blur,
+/// auto-exposure / ACES / gamma / saturation, FSR 1.0, TAA/SMAA/FXAA, Motion Blur, CAS, and Frame Gen.
+/// Runs on the thread that owns the GL context.
 void present(unsigned src_tex, int efb_w, int efb_h, const SceneDepth& depth, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
              const gfx::GfxConfig& cfg);
+
+/// When Frame Generation is active and a previous frame is available, draws the Optical Flow
+/// interpolated intermediate frame (t = 0.5) to FBO 0 in (vx, vy, vw, vh) and returns true.
+bool present_interpolated(int vx, int vy, int vw, int vh, const gfx::GfxConfig& cfg);
+
+/// Draws the current real frame (t = 1.0) to FBO 0 after the interpolated frame was swapped,
+/// and rotates the Frame Gen history buffer.
+void present_final(int vx, int vy, int vw, int vh);
 
 }  // namespace swa::post

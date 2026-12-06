@@ -22,7 +22,7 @@ namespace {
 RecompFunc g_lifted_option_update = nullptr;  // 0x80358144 option menu: per-frame update (this=r3)
 RecompFunc g_lifted_option_nav = nullptr;     // 0x8035778C option menu: cursor up / down (this=r3)
 RecompFunc g_kpad_read = nullptr;             // 0x8048084C KPADRead (HLE of sdk_hle.cpp)
-constexpr uint32_t kIntroOutroPlaying = 0x803571E0u;  // nonzero while the menu's open / close animation plays
+constexpr uint32_t kIntroOutroPlaying = 0x803571E0u;  // returns 0 while open / close animation plays, nonzero when ready
 constexpr uint32_t kRowAnims = 0x803588C0u;      // plays "select" on row this+452, "idle" on the others
 constexpr uint32_t kCursorFeedback = 0x80355948u;  // cursor-move feedback, as when the game moves its cursor
 constexpr uint32_t kGameLanguage = 0x8086F408u;  // 0 JP, 1/2 EN, 3 FR, 4 DE, 5 ES, 6 IT
@@ -38,7 +38,7 @@ void hle_option_update(PPCContext& ctx, WiiMemory& mem) {
         g_parked = false;
     }
     swa_call(ctx, mem, kIntroOutroPlaying);
-    const bool animating = ctx.r[3] != 0;
+    const bool animating = (ctx.r[3] == 0);
     ctx.r[3] = self;
     g_lifted_option_update(ctx, mem);
     const int state = int(int32_t(mem.read32(self + 464u)));  // 0 row list, 1 sub-window, 3 info

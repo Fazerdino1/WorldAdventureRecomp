@@ -1,5 +1,7 @@
 #include "os_sched.hpp"
 
+#include "gfx_config.hpp"
+#include "gx_gl.hpp"
 #include "logger.hpp"
 #include "sdk_hle.hpp"
 
@@ -43,8 +45,11 @@ constexpr uint32_t kIntrPIVI = 24u;  // __OS_INTERRUPT_PI_VI
 constexpr uint32_t kIntrDSPAI = 5u;  // __OS_INTERRUPT_DSP_AI (AI DMA done)
 
 constexpr uint32_t kMsrEE = 0x8000u;
-constexpr auto kRetracePeriod = std::chrono::nanoseconds(1'000'000'000 / 60);
 constexpr auto kAudioPeriod = std::chrono::nanoseconds(3'000'000);  // one AX frame: 96 samples at 32 kHz
+
+inline std::chrono::nanoseconds retrace_period() {
+    return std::chrono::nanoseconds(1'000'000'000 / 60);
+}
 
 std::mutex g_mutex;
 std::condition_variable g_cv;
@@ -150,8 +155,9 @@ bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     }
     const auto now = sched_clock();
     if (now >= g_next_retrace) {
-        g_next_retrace += kRetracePeriod;
-        if (now >= g_next_retrace) g_next_retrace = now + kRetracePeriod;  // don't replay missed frames
+        const auto rp = retrace_period();
+        g_next_retrace += rp;
+        if (now >= g_next_retrace) g_next_retrace = now + rp;  // don't replay missed frames
         raise_interrupt(ctx, mem, kIntrPIVI);
         delivered = true;
     }
@@ -236,9 +242,12 @@ void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield) {
             // Sleep (in host time) until the next emulated event
             const auto wait = std::min(g_next_retrace, g_next_audio) - sched_clock();
             const int speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
-            if (wait.count() > 0) {
+            const auto scaled = wait / speed;
+            if (scaled > std::chrono::microseconds(1500)) {
                 std::unique_lock lk(g_pending_mutex);
-                g_pending_cv.wait_for(lk, wait / speed, [] { return !g_pending.empty(); });
+                g_pending_cv.wait_for(lk, scaled - std::chrono::microseconds(1000), [] { return !g_pending.empty(); });
+            } else if (scaled.count() > 0) {
+                std::this_thread::yield();
             }
         }
     }
@@ -283,7 +292,7 @@ void sched_adopt_current_thread(WiiMemory& mem) {
     t_self = mem.read32(kCurrentThreadAddr);
     g_running = t_self;
     g_started.insert(t_self);
-    g_next_retrace = sched_clock() + kRetracePeriod;
+    g_next_retrace = sched_clock() + retrace_period();
     g_next_audio = sched_clock() + kAudioPeriod;
 }
 

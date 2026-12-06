@@ -2,6 +2,7 @@
 #include "gx.hpp"
 
 #include "ax_hle.hpp"
+#include "freecam.hpp"
 #include "gx_gl.hpp"
 #include "os_sched.hpp"
 #include "rso_runtime.hpp"
@@ -405,7 +406,19 @@ bool fps30_mode() {
 }
 
 void hle_set_frame_rate(PPCContext& ctx, WiiMemory& mem) {
-    if (ctx.r[4] == 30u) ctx.r[4] = 60u;
+    const uint32_t req = ctx.r[4];
+    const uint32_t caller = ctx.lr;
+    if (req == 30u) {
+        ctx.r[4] = 60u;
+    }
+    static uint32_t last_caller = 0;
+    static uint32_t last_actual = 0;
+    if (caller != last_caller || ctx.r[4] != last_actual) {
+        last_caller = caller;
+        last_actual = ctx.r[4];
+        std::cout << "[FPS] SetFrameRate(" << req << " -> " << ctx.r[4]
+                  << ") lr=0x" << std::hex << caller << std::dec << "\n";
+    }
     g_lifted_set_frame_rate(ctx, mem);
 }
 
@@ -430,13 +443,27 @@ void hle_conf_get_aspect_ratio(PPCContext& ctx, WiiMemory&) {
     ctx.r[3] = (gfx::get().aspect_ratio != 0) ? 1u : 0u;
 }
 
-// 0x802217C4 SoundStreamManager::PlayStart_SonicBattleBGM():
+// 0x802217C4 SoundStreamManager::PlayStart_SonicBattleBGM() and 0x80221254 PlayBGM():
 // Optional toggle in Gameplay settings to keep Night stage BGM during Werehog fights.
 RecompFunc g_lifted_battle_bgm_start = nullptr;
+RecompFunc g_lifted_play_bgm = nullptr;
 
 void hle_werehog_battle_bgm_start(PPCContext& ctx, WiiMemory& mem) {
     if (gfx::get().werehog_battle_music == 0) return;
     g_lifted_battle_bgm_start(ctx, mem);
+}
+
+void hle_sound_play_bgm(PPCContext& ctx, WiiMemory& mem) {
+    if (gfx::get().werehog_battle_music == 0 && ctx.r[4] >= 0x80000000u && ctx.r[4] < 0x93FFF000u &&
+        mem.read32(ctx.r[4]) == 0x21u) {
+        static bool logged = false;
+        if (!logged) {
+            std::cout << "[Gameplay] Werehog battle music blocked (BGM 0x21)\n";
+            logged = true;
+        }
+        return;
+    }
+    g_lifted_play_bgm(ctx, mem);
 }
 
 // 0x803374B0 CheckSkipMovie():
@@ -564,6 +591,28 @@ void hle_wpad_control(PPCContext& ctx, WiiMemory& mem) {
     ctx.r[3] = result;
 }
 
+// 0x803AF020 ControllerWarning::CheckAndShow: suppressed for native PC launch
+void hle_nop_warn(PPCContext&, WiiMemory&) {}
+
+// 0x8001F564 CPadManager::PadMotorStart / 0x8001F62C PadMotorStop -> SDL2 Rumble
+RecompFunc g_lifted_pad_motor_start = nullptr;
+RecompFunc g_lifted_pad_motor_stop = nullptr;
+void hle_pad_motor_start(PPCContext& ctx, WiiMemory& mem) {
+    gxgl::set_rumble(true);
+    if (g_lifted_pad_motor_start) g_lifted_pad_motor_start(ctx, mem);
+}
+void hle_pad_motor_stop(PPCContext& ctx, WiiMemory& mem) {
+    gxgl::set_rumble(false);
+    if (g_lifted_pad_motor_stop) g_lifted_pad_motor_stop(ctx, mem);
+}
+
+// 0x800142A0 NNRender::SetCamera -> FreeCam / Photo Mode override
+RecompFunc g_lifted_nn_set_camera = nullptr;
+void hle_nn_set_camera(PPCContext& ctx, WiiMemory& mem) {
+    freecam::on_set_camera(ctx, mem);
+    if (g_lifted_nn_set_camera) g_lifted_nn_set_camera(ctx, mem);
+}
+
 // KPADRead(chan, KPADStatus* bufs, u32 length) (0x8048084C): the Bluetooth stack is not emulated,
 // so the newest sample is synthesized from the keyboard (Wii Remote + Nunchuk on channel 0).
 void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
@@ -575,6 +624,16 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
     static uint32_t prev = 0;
     static uint32_t frame = 0;
     ++frame;
+    if (gfx::get().werehog_battle_music == 0) {
+        const uint32_t ssm = mem.read32(0x8086F0C0u);  // SoundStreamManager::s_pInstance
+        if (ssm >= 0x80000000u && ssm < 0x93FFF000u && mem.read32(ssm + 412u) != 0u) {
+            const PPCContext saved = ctx;
+            ctx.r[3] = ssm;
+            swa_call(ctx, mem, 0x80221880u);  // PlayFinish_SonicBattleBGM
+            ctx = saved;
+            std::cout << "[Gameplay] Stopped active Werehog battle music\n";
+        }
+    }
     // SWA_INPUT_SCRIPT=start-end:hexbuttons,...: scripted presses (KPAD sample counter), for testing
     static const std::vector<std::array<uint32_t, 3>> script = [] {
         std::vector<std::array<uint32_t, 3>> v;
@@ -1282,9 +1341,18 @@ void swa_register_sdk_hle() {
     swa_register_func(0x803E6390u, &hle_dc_zero_range);  // DCZeroRange
     swa_register_func(0x80415E50u, &hle_construct_array);
     swa_register_func(0x8046F9DCu, &hle_wpad_control);
+    swa_register_func(0x803AF020u, &hle_nop_warn);  // suppress Wii Classic Controller boot popup
+    g_lifted_pad_motor_start = swa_get_func(0x8001F564u);
+    if (g_lifted_pad_motor_start) swa_register_func(0x8001F564u, &hle_pad_motor_start);
+    g_lifted_pad_motor_stop = swa_get_func(0x8001F62Cu);
+    if (g_lifted_pad_motor_stop) swa_register_func(0x8001F62Cu, &hle_pad_motor_stop);
+    g_lifted_nn_set_camera = swa_get_func(0x800142A0u);
+    if (g_lifted_nn_set_camera) swa_register_func(0x800142A0u, &hle_nn_set_camera);
     swa_register_func(0x8043C8D4u, &hle_conf_get_aspect_ratio);
     g_lifted_battle_bgm_start = swa_get_func(0x802217C4u);
     if (g_lifted_battle_bgm_start) swa_register_func(0x802217C4u, &hle_werehog_battle_bgm_start);
+    g_lifted_play_bgm = swa_get_func(0x80221254u);
+    if (g_lifted_play_bgm) swa_register_func(0x80221254u, &hle_sound_play_bgm);
     g_lifted_check_skip_movie = swa_get_func(0x803374B0u);
     if (g_lifted_check_skip_movie) swa_register_func(0x803374B0u, &hle_check_skip_movie);
     if (!fps30_mode()) {

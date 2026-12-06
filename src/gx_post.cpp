@@ -21,6 +21,18 @@ void main() {
 }
 )";
 
+const char* kBlitFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+void main() {
+    vec2 uv = clamp(u_rect.xy + v_uv * u_rect.zw, u_clamp.xy, u_clamp.zw);
+    frag = vec4(texture(u_src, uv).rgb, 1.0);
+}
+)";
+
 // Bright pass + 4x downsample (4 bilinear taps cover the 4x4 source texels)
 const char* kBrightFs = R"(#version 430 core
 in vec2 v_uv;
@@ -92,14 +104,14 @@ void main() {
     vec3 py1 = view_pos(v_uv + dy) - P, py2 = P - view_pos(v_uv - dy);
     vec3 N = normalize(cross(abs(px1.z) < abs(px2.z) ? px1 : px2, abs(py1.z) < abs(py2.z) ? py1 : py2));
     if (dot(N, P) > 0.0) N = -N;
-    float radius = 0.06 * P.z;  // world radius grows with distance: constant on screen
+    float radius = 0.06 * P.z;
     vec2 r_uv = vec2(radius * abs(u_proj.x), radius * abs(u_proj.y)) / P.z * 0.5;
     float angle = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     const int N_SAMPLES = 12;
     float ao = 0.0;
     for (int i = 0; i < N_SAMPLES; ++i) {
         float t = (float(i) + 0.5) / float(N_SAMPLES);
-        float a = angle + float(i) * 2.3999632;  // golden angle spiral
+        float a = angle + float(i) * 2.3999632;
         vec2 uv = v_uv + vec2(cos(a), sin(a)) * r_uv * t;
         vec3 v = view_pos(uv) - P;
         float vv = dot(v, v);
@@ -111,23 +123,192 @@ void main() {
 }
 )";
 
+// Screen-Space Reflections (half-res) using GX depth + reconstructed normals
+const char* kSsrFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_scene;
+uniform sampler2D u_depth;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform ivec4 u_region;
+uniform vec4 u_proj;
+uniform vec2 u_zrf;
+uniform vec2 u_texel;
+
+float view_z(vec2 uv) {
+    ivec2 p = clamp(u_region.xy + ivec2(uv * vec2(u_region.zw)), u_region.xy, u_region.xy + u_region.zw - 1);
+    float d = texelFetch(u_depth, p, 0).r;
+    if (d >= 0.999999) return 1e9;
+    float den = d * 16777215.0 - u_zrf.y + u_zrf.x * u_proj.z;
+    float z = u_zrf.x * u_proj.w / den;
+    return z > 0.0 ? z : 1e9;
+}
+vec3 view_pos(vec2 uv) {
+    float z = view_z(uv);
+    return vec3((uv * 2.0 - 1.0) / u_proj.xy * z, z);
+}
+
+void main() {
+    vec3 P = view_pos(v_uv);
+    if (P.z >= 1e8) { frag = vec4(0.0); return; }
+    vec2 dx = vec2(u_texel.x, 0.0), dy = vec2(0.0, u_texel.y);
+    vec3 px1 = view_pos(v_uv + dx) - P, px2 = P - view_pos(v_uv - dx);
+    vec3 py1 = view_pos(v_uv + dy) - P, py2 = P - view_pos(v_uv - dy);
+    vec3 N = normalize(cross(abs(px1.z) < abs(px2.z) ? px1 : px2, abs(py1.z) < abs(py2.z) ? py1 : py2));
+    if (dot(N, P) > 0.0) N = -N;
+
+    // Glossy/horizontal surfaces (water, marble floors) reflect more strongly
+    float flatness = smoothstep(0.35, 0.85, abs(N.y));
+    if (flatness <= 0.01) { frag = vec4(0.0); return; }
+
+    vec3 V = normalize(P);
+    vec3 R = reflect(V, N);
+    float fresnel = pow(1.0 - max(dot(-V, N), 0.0), 3.0) * 0.75 + 0.25;
+
+    float step_len = max(0.25, P.z * 0.03);
+    vec3 cur = P + N * 0.05;
+    vec3 hit_col = vec3(0.0);
+    float hit = 0.0;
+    for (int i = 0; i < 20; ++i) {
+        cur += R * step_len;
+        step_len *= 1.12;
+        if (cur.z <= 0.05) break;
+        vec2 suv = (cur.xy / cur.z * u_proj.xy) * 0.5 + 0.5;
+        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
+        float sz = view_z(suv);
+        float diff = cur.z - sz;
+        if (diff > 0.0 && diff < step_len * 1.8) {
+            vec2 edge = smoothstep(vec2(0.0), vec2(0.08), suv) * (1.0 - smoothstep(vec2(0.92), vec2(1.0), suv));
+            vec2 cuv = clamp(u_rect.xy + suv * u_rect.zw, u_clamp.xy, u_clamp.zw);
+            hit_col = texture(u_scene, cuv).rgb;
+            hit = edge.x * edge.y * flatness * fresnel;
+            break;
+        }
+    }
+    frag = vec4(hit_col * hit, hit);
+}
+)";
+
+// Volumetric God Rays (quarter-res radial scattering from far sky / bright areas)
+const char* kGodRaysFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_scene;
+uniform sampler2D u_depth;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform ivec4 u_region;
+
+void main() {
+    vec2 sun_uv = vec2(0.5, 0.82);
+    vec2 delta = (v_uv - sun_uv) * (1.0 / 24.0) * 0.85;
+    vec2 uv = v_uv;
+    float illum = 1.0;
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < 24; ++i) {
+        uv -= delta;
+        vec2 cuv = clamp(uv, vec2(0.001), vec2(0.999));
+        ivec2 dp = clamp(u_region.xy + ivec2(cuv * vec2(u_region.zw)), u_region.xy, u_region.xy + u_region.zw - 1);
+        float d = texelFetch(u_depth, dp, 0).r;
+        float sky = smoothstep(0.96, 0.9999, d);
+        vec3 s = texture(u_scene, clamp(u_rect.xy + cuv * u_rect.zw, u_clamp.xy, u_clamp.zw)).rgb;
+        float l = dot(s, vec3(0.299, 0.587, 0.114));
+        acc += s * sky * smoothstep(0.45, 0.95, l) * illum;
+        illum *= 0.94;
+    }
+    frag = vec4(acc * (1.0 / 24.0) * 1.4, 1.0);
+}
+)";
+
+// Depth of Field (16-tap Vogel disk Bokeh gather at EFB crop resolution)
+const char* kDofFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_scene;
+uniform sampler2D u_depth;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform ivec4 u_region;
+uniform vec4 u_proj;
+uniform vec2 u_zrf;
+uniform vec2 u_texel;
+uniform float u_focus;
+uniform float u_strength;
+
+float view_z(vec2 uv) {
+    ivec2 p = clamp(u_region.xy + ivec2(uv * vec2(u_region.zw)), u_region.xy, u_region.xy + u_region.zw - 1);
+    float d = texelFetch(u_depth, p, 0).r;
+    if (d >= 0.999999) return 500.0;
+    float den = d * 16777215.0 - u_zrf.y + u_zrf.x * u_proj.z;
+    float z = u_zrf.x * u_proj.w / den;
+    return z > 0.0 ? min(z, 500.0) : 500.0;
+}
+
+void main() {
+    float z = view_z(v_uv);
+    float coc = clamp(abs(z - u_focus) / max(u_focus * 0.85, 1.0), 0.0, 1.0) * u_strength;
+    vec2 center_uv = clamp(u_rect.xy + v_uv * u_rect.zw, u_clamp.xy, u_clamp.zw);
+    vec3 center = texture(u_scene, center_uv).rgb;
+    if (coc < 0.02) {
+        frag = vec4(center, 1.0);
+        return;
+    }
+    vec2 rad = u_texel * (coc * 6.0);
+    vec3 acc = center;
+    float wsum = 1.0;
+    for (int i = 0; i < 16; ++i) {
+        float r = sqrt((float(i) + 0.5) / 16.0);
+        float a = float(i) * 2.3999632;
+        vec2 off = vec2(cos(a), sin(a)) * r * rad;
+        vec2 suv = clamp(u_rect.xy + (v_uv + off) * u_rect.zw, u_clamp.xy, u_clamp.zw);
+        vec3 s = texture(u_scene, suv).rgb;
+        float w = 1.0 + dot(s, vec3(0.299, 0.587, 0.114)) * 0.5;
+        acc += s * w;
+        wsum += w;
+    }
+    frag = vec4(acc / wsum, 1.0);
+}
+)";
+
+// 8x8 Auto-Exposure log-luminance downsample
+const char* kAutoExpFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+void main() {
+    vec2 uv = clamp(u_rect.xy + v_uv * u_rect.zw, u_clamp.xy, u_clamp.zw);
+    vec3 c = texture(u_src, uv).rgb;
+    float l = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+    frag = vec4(vec3(log(l)), 1.0);
+}
+)";
+
 const char* kCompositeFs = R"(#version 430 core
 in vec2 v_uv;
 out vec4 frag;
 uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
 uniform sampler2D u_ao;
-uniform vec4 u_scene_rect;   // x0, y0, w, h in normalized UVs
-uniform vec4 u_scene_clamp;  // min_u, min_v, max_u, max_v
+uniform sampler2D u_ssr;
+uniform sampler2D u_rays;
+uniform sampler2D u_luma;
+uniform vec4 u_scene_rect;
+uniform vec4 u_scene_clamp;
 uniform float u_ao_k;
 uniform float u_bloom_k;
+uniform float u_ssr_k;
+uniform float u_rays_k;
 uniform float u_radial;
 uniform float u_exposure;
 uniform float u_gamma;
 uniform float u_saturation;
 uniform int u_tonemap;
+uniform int u_auto_exp;
 
-vec3 aces(vec3 x) {  // Narkowicz 2015 fit
+vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
@@ -149,9 +330,25 @@ void main() {
         c = texture(u_scene, suv).rgb;
     }
     if (u_ao_k > 0.0) c *= mix(1.0, texture(u_ao, v_uv).r, u_ao_k);
+    if (u_ssr_k > 0.0) {
+        vec4 ssr = texture(u_ssr, v_uv);
+        c = mix(c, max(c, ssr.rgb), clamp(ssr.a * u_ssr_k, 0.0, 0.85));
+    }
     if (u_bloom_k > 0.0) c += texture(u_bloom, v_uv).rgb * u_bloom_k;
-    if (u_tonemap == 1 || abs(u_exposure - 1.0) > 1e-4) {
-        vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2)) * u_exposure;
+    if (u_rays_k > 0.0) c += texture(u_rays, v_uv).rgb * u_rays_k;
+
+    float exp_mul = u_exposure;
+    if (u_auto_exp != 0) {
+        float avg_log = 0.0;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x)
+                avg_log += texture(u_luma, (vec2(x, y) + 0.5) * 0.25).r;
+        float avg_l = exp(avg_log / 16.0);
+        exp_mul *= clamp(0.28 / max(avg_l, 0.05), 0.65, 1.85);
+    }
+
+    if (u_tonemap == 1 || abs(exp_mul - 1.0) > 1e-4) {
+        vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2)) * exp_mul;
         if (u_tonemap == 1) lin = aces(lin) / aces(vec3(1.0)).r;
         c = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
     }
@@ -163,6 +360,77 @@ void main() {
         c = pow(max(c, vec3(0.0)), vec3(1.0 / u_gamma));
     }
     frag = vec4(c, 1.0);
+}
+)";
+
+// AMD FidelityFX FSR 1.0 EASU (Edge-Adaptive Spatial Upsampling, 12-tap Lanczos-2)
+const char* kFsrEasuFsClean = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform vec2 u_src_size;
+uniform vec2 u_rcp;
+
+float luma(vec3 c) { return c.g * 0.5 + (c.r + c.b) * 0.25; }
+vec3 samp(vec2 base, vec2 o) {
+    return texture(u_src, clamp(base + o * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+}
+
+void main() {
+    vec2 p = v_uv * u_src_size - 0.5;
+    vec2 fp = floor(p);
+    vec2 f = p - fp;
+    vec2 base = u_rect.xy + (fp + 0.5) * u_rcp;
+
+    vec3 b  = samp(base, vec2( 0.0, -1.0));
+    vec3 c  = samp(base, vec2( 1.0, -1.0));
+    vec3 e  = samp(base, vec2(-1.0,  0.0));
+    vec3 f0 = samp(base, vec2( 0.0,  0.0));
+    vec3 g  = samp(base, vec2( 1.0,  0.0));
+    vec3 h  = samp(base, vec2( 2.0,  0.0));
+    vec3 i  = samp(base, vec2(-1.0,  1.0));
+    vec3 j  = samp(base, vec2( 0.0,  1.0));
+    vec3 k  = samp(base, vec2( 1.0,  1.0));
+    vec3 l  = samp(base, vec2( 2.0,  1.0));
+    vec3 n  = samp(base, vec2( 0.0,  2.0));
+    vec3 o  = samp(base, vec2( 1.0,  2.0));
+
+    float lf0 = luma(f0), lg = luma(g), lj = luma(j), lk = luma(k);
+    float le = luma(e), lh = luma(h), lb = luma(b), ln = luma(n);
+    vec2 dir = vec2((lg - le) + (lk - luma(i)) + (lh - lf0) + (luma(l) - lj),
+                    (lj - lb) + (lk - luma(c)) + (ln - lf0) + (luma(o) - lg));
+    float d2 = dot(dir, dir);
+    float edge_str = clamp(sqrt(d2) * 2.0, 0.0, 1.0);
+    vec2 n_dir = d2 > 1e-6 ? dir * inversesqrt(d2) : vec2(1.0, 0.0);
+
+    vec3 mn4 = min(min(f0, g), min(j, k));
+    vec3 mx4 = max(max(f0, g), max(j, k));
+
+    vec2 offs[12] = vec2[12](
+        vec2(0, -1), vec2(1, -1),
+        vec2(-1, 0), vec2(0, 0), vec2(1, 0), vec2(2, 0),
+        vec2(-1, 1), vec2(0, 1), vec2(1, 1), vec2(2, 1),
+        vec2(0, 2), vec2(1, 2)
+    );
+    vec3 cols[12] = vec3[12](b, c, e, f0, g, h, i, j, k, l, n, o);
+
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    float stretch = 1.0 + edge_str * 0.65;
+    for (int t = 0; t < 12; ++t) {
+        vec2 d = offs[t] - f;
+        float along = dot(d, n_dir);
+        float perp = dot(d, vec2(-n_dir.y, n_dir.x));
+        float dist2 = (along * along) / (stretch * stretch) + (perp * perp);
+        float w = (25.0 / 16.0 * pow(clamp(1.0 - dist2 * 0.25, 0.0, 1.0), 2.0) - 9.0 / 16.0) *
+                  pow(clamp(1.0 - dist2 * 0.25, 0.0, 1.0), 2.0);
+        acc += cols[t] * w;
+        wsum += w;
+    }
+    vec3 out_c = clamp(acc / max(wsum, 1e-4), mn4, mx4);
+    frag = vec4(out_c, 1.0);
 }
 )";
 
@@ -198,14 +466,210 @@ void main() {
 }
 )";
 
+// SMAA Edge Detection (Luma)
+const char* kSmaaEdgeFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform vec2 u_rcp;
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+    vec2 uv = u_rect.xy + v_uv * u_rect.zw;
+    float l  = luma(texture(u_src, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb);
+    float ll = luma(texture(u_src, clamp(uv + vec2(-1.0,  0.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb);
+    float lt = luma(texture(u_src, clamp(uv + vec2( 0.0, -1.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb);
+    float lr = luma(texture(u_src, clamp(uv + vec2( 1.0,  0.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb);
+    float lb = luma(texture(u_src, clamp(uv + vec2( 0.0,  1.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb);
+    vec2 d = abs(vec2(l - ll, l - lt));
+    vec2 mx = max(abs(vec2(l - lr, l - lb)), d);
+    vec2 edge = step(vec2(0.08), d) * step(mx * 0.5, d);
+    frag = vec4(edge, 0.0, 1.0);
+}
+)";
+
+// SMAA Directional Neighborhood Blend
+const char* kSmaaBlendFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform sampler2D u_edge;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform vec2 u_rcp;
+void main() {
+    vec2 uv = u_rect.xy + v_uv * u_rect.zw;
+    vec2 e = texture(u_edge, v_uv).rg;
+    vec2 er = texture(u_edge, v_uv + vec2(u_rcp.x, 0.0)).rg;
+    vec2 eb = texture(u_edge, v_uv + vec2(0.0, u_rcp.y)).rg;
+    vec4 w = vec4(e.x, er.x, e.y, eb.y);
+    float sum = w.x + w.y + w.z + w.w;
+    vec3 c = texture(u_src, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb;
+    if (sum < 0.01) { frag = vec4(c, 1.0); return; }
+    vec3 cl = texture(u_src, clamp(uv + vec2(-0.5,  0.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 cr = texture(u_src, clamp(uv + vec2( 0.5,  0.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 ct = texture(u_src, clamp(uv + vec2( 0.0, -0.5) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 cb = texture(u_src, clamp(uv + vec2( 0.0,  0.5) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 b = (cl * w.x + cr * w.y + ct * w.z + cb * w.w) / sum;
+    frag = vec4(mix(c, b, 0.65), 1.0);
+}
+)";
+
+// TAA (Temporal Anti-Aliasing with 3x3 YCoCg variance AABB clamping)
+const char* kTaaFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_curr;
+uniform sampler2D u_hist;
+uniform vec2 u_rcp;
+
+vec3 rgb2ycocg(vec3 c) {
+    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+                0.5 * c.r - 0.5 * c.b,
+                -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+vec3 ycocg2rgb(vec3 y) {
+    return clamp(vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z), 0.0, 1.0);
+}
+
+void main() {
+    vec3 c = texture(u_curr, v_uv).rgb;
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            vec3 s = rgb2ycocg(texture(u_curr, v_uv + vec2(i, j) * u_rcp).rgb);
+            m1 += s;
+            m2 += s * s;
+        }
+    }
+    vec3 mu = m1 / 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
+    vec3 box_min = mu - sigma * 1.15;
+    vec3 box_max = mu + sigma * 1.15;
+
+    vec3 h = rgb2ycocg(texture(u_hist, v_uv).rgb);
+    h = clamp(h, box_min, box_max);
+    vec3 h_rgb = ycocg2rgb(h);
+    float diff = length(c - h_rgb);
+    float alpha = mix(0.12, 0.35, smoothstep(0.02, 0.25, diff));
+    frag = vec4(mix(h_rgb, c, alpha), 1.0);
+}
+)";
+
+// Quarter-res Dense Optical Flow (5x5 block matching + subpixel refinement)
+const char* kFlowFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_prev;
+uniform sampler2D u_curr;
+uniform vec2 u_rcp;  // 1 / flow_res
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+void main() {
+    float c0 = luma(texture(u_curr, v_uv).rgb);
+    float cx = luma(texture(u_curr, v_uv + vec2(u_rcp.x, 0.0)).rgb);
+    float cy = luma(texture(u_curr, v_uv + vec2(0.0, u_rcp.y)).rgb);
+    float best_sad = 1e9;
+    vec2 best_off = vec2(0.0);
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
+            vec2 off = vec2(float(dx), float(dy)) * u_rcp;
+            float p0 = luma(texture(u_prev, v_uv + off).rgb);
+            float px = luma(texture(u_prev, v_uv + off + vec2(u_rcp.x, 0.0)).rgb);
+            float py = luma(texture(u_prev, v_uv + off + vec2(0.0, u_rcp.y)).rgb);
+            float sad = abs(p0 - c0) + abs(px - cx) + abs(py - cy) + 0.0005 * float(dx * dx + dy * dy);
+            if (sad < best_sad) {
+                best_sad = sad;
+                best_off = off;
+            }
+        }
+    }
+    // Zero out flow on scene cuts / disocclusions
+    if (best_sad > 0.35) best_off = vec2(0.0);
+    frag = vec4(best_off, best_sad, 1.0);
+}
+)";
+
+// Directional Velocity Motion Blur driven by Optical Flow
+const char* kMotionBlurFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform sampler2D u_flow;
+uniform float u_strength;
+void main() {
+    vec2 vel = texture(u_flow, v_uv).rg;
+    float spd = length(vel);
+    vec3 c = texture(u_src, v_uv).rgb;
+    if (spd < 0.001) { frag = vec4(c, 1.0); return; }
+    vec2 dir = vel * clamp(u_strength, 0.0, 1.0) * 0.55;
+    float max_len = 0.03;
+    float dl = length(dir);
+    if (dl > max_len) dir *= max_len / dl;
+    vec3 acc = c;
+    for (int i = 1; i <= 5; ++i) {
+        float t = float(i) / 5.0 - 0.5;
+        acc += texture(u_src, clamp(v_uv + dir * t, vec2(0.001), vec2(0.999))).rgb;
+    }
+    frag = vec4(acc / 6.0, 1.0);
+}
+)";
+
+// Bidirectional Motion-Compensated Frame Interpolation (t = 0.5)
+const char* kFgInterpFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_prev;
+uniform sampler2D u_curr;
+uniform sampler2D u_flow;
+void main() {
+    vec3 fl = texture(u_flow, v_uv).rgb;
+    vec2 v = clamp(fl.rg, vec2(-0.04), vec2(0.04));
+    vec3 cp = texture(u_prev, clamp(v_uv + v * 0.5, vec2(0.001), vec2(0.999))).rgb;
+    vec3 cc = texture(u_curr, clamp(v_uv - v * 0.5, vec2(0.001), vec2(0.999))).rgb;
+    float diff = length(cp - cc);
+    float fallback = smoothstep(0.20, 0.45, diff);
+    vec3 blended = mix(cp, cc, 0.5);
+    frag = vec4(mix(blended, texture(u_curr, v_uv).rgb, fallback), 1.0);
+}
+)";
+
+// AMD FidelityFX CAS (5-tap Contrast Adaptive Sharpening)
+const char* kCasFs = R"(#version 430 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_src;
+uniform vec4 u_rect;
+uniform vec4 u_clamp;
+uniform vec2 u_rcp;
+uniform float u_sharp;
+void main() {
+    vec2 uv = u_rect.xy + v_uv * u_rect.zw;
+    vec3 e = texture(u_src, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 b = texture(u_src, clamp(uv + vec2( 0.0, -1.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 d = texture(u_src, clamp(uv + vec2(-1.0,  0.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 f = texture(u_src, clamp(uv + vec2( 1.0,  0.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 h = texture(u_src, clamp(uv + vec2( 0.0,  1.0) * u_rcp, u_clamp.xy, u_clamp.zw)).rgb;
+    vec3 mn = min(e, min(min(b, d), min(f, h)));
+    vec3 mx = max(e, max(max(b, d), max(f, h)));
+    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 w = amp * (-mix(0.0, 0.125, u_sharp));
+    vec3 out_c = (e + (b + d + f + h) * w) / (1.0 + 4.0 * w);
+    frag = vec4(clamp(out_c, 0.0, 1.0), 1.0);
+}
+)";
+
 struct Target {
     GLuint tex = 0, fbo = 0;
     int w = 0, h = 0;
     GLenum ifmt = GL_RGBA8;
-    void ensure(int nw, int nh, GLenum internal_fmt = GL_RGBA8, GLenum fmt = GL_RGBA) {
+    GLenum dtype = GL_UNSIGNED_BYTE;
+    void ensure(int nw, int nh, GLenum internal_fmt = GL_RGBA8, GLenum fmt = GL_RGBA, GLenum type = GL_UNSIGNED_BYTE) {
         nw = std::max(nw, 1);
         nh = std::max(nh, 1);
-        if (tex && w == nw && h == nh && ifmt == internal_fmt) return;
+        if (tex && w == nw && h == nh && ifmt == internal_fmt && dtype == type) return;
         if (!tex) {
             gl.GenTextures(1, &tex);
             gl.GenFramebuffers(1, &fbo);
@@ -213,8 +677,9 @@ struct Target {
         w = nw;
         h = nh;
         ifmt = internal_fmt;
+        dtype = type;
         gl.BindTexture(GL_TEXTURE_2D, tex);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, nullptr);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0, fmt, type, nullptr);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -242,31 +707,74 @@ struct Target {
 
 bool g_init = false, g_failed = false;
 GLuint g_vao = 0, g_black = 0, g_white = 0;
-GLuint p_bright = 0, p_blur = 0, p_composite = 0, p_fxaa = 0, p_ssao = 0;
-Target t_bloom_a, t_bloom_b, t_ldr, t_ao_a, t_ao_b;
+GLuint p_blit = 0, p_bright = 0, p_blur = 0, p_composite = 0, p_fxaa = 0, p_ssao = 0, p_cas = 0;
+GLuint p_ssr = 0, p_rays = 0, p_dof = 0, p_auto_exp = 0, p_fsr = 0;
+GLuint p_smaa_edge = 0, p_smaa_blend = 0, p_taa = 0, p_flow = 0, p_mblur = 0, p_fg = 0;
+
+Target t_bloom_a, t_bloom_b, t_ao_a, t_ao_b, t_ssr, t_rays, t_dof, t_luma;
+Target t_ldr, t_fsr, t_taa_hist, t_taa_out, t_smaa_edge, t_smaa_out, t_flow, t_mblur;
+Target t_fg_prev, t_fg_curr;
+bool g_taa_has_hist = false;
+bool g_fg_has_prev = false;
 
 struct PostLocs {
+    GLint blit_src = -1, blit_rect = -1, blit_clamp = -1;
     GLint bright_src = -1, bright_rect = -1, bright_clamp = -1, bright_texel = -1, bright_thresh = -1;
     GLint blur_src = -1, blur_dir = -1;
     GLint ssao_depth = -1, ssao_region = -1, ssao_proj = -1, ssao_zrf = -1, ssao_texel = -1;
-    GLint comp_scene = -1, comp_bloom = -1, comp_ao = -1, comp_rect = -1, comp_clamp = -1;
-    GLint comp_ao_k = -1, comp_bloom_k = -1, comp_radial = -1, comp_exp = -1, comp_gamma = -1, comp_sat = -1, comp_tm = -1;
+    GLint ssr_scene = -1, ssr_depth = -1, ssr_rect = -1, ssr_clamp = -1, ssr_region = -1, ssr_proj = -1, ssr_zrf = -1, ssr_texel = -1;
+    GLint rays_scene = -1, rays_depth = -1, rays_rect = -1, rays_clamp = -1, rays_region = -1;
+    GLint dof_scene = -1, dof_depth = -1, dof_rect = -1, dof_clamp = -1, dof_region = -1, dof_proj = -1, dof_zrf = -1, dof_texel = -1, dof_focus = -1, dof_str = -1;
+    GLint ae_src = -1, ae_rect = -1, ae_clamp = -1;
+    GLint comp_scene = -1, comp_bloom = -1, comp_ao = -1, comp_ssr = -1, comp_rays = -1, comp_luma = -1;
+    GLint comp_rect = -1, comp_clamp = -1;
+    GLint comp_ao_k = -1, comp_bloom_k = -1, comp_ssr_k = -1, comp_rays_k = -1, comp_radial = -1;
+    GLint comp_exp = -1, comp_gamma = -1, comp_sat = -1, comp_tm = -1, comp_ae = -1;
+    GLint fsr_src = -1, fsr_rect = -1, fsr_clamp = -1, fsr_src_size = -1, fsr_rcp = -1;
     GLint fxaa_src = -1, fxaa_rect = -1, fxaa_clamp = -1, fxaa_rcp = -1;
+    GLint smaa_e_src = -1, smaa_e_rect = -1, smaa_e_clamp = -1, smaa_e_rcp = -1;
+    GLint smaa_b_src = -1, smaa_b_edge = -1, smaa_b_rect = -1, smaa_b_clamp = -1, smaa_b_rcp = -1;
+    GLint taa_curr = -1, taa_hist = -1, taa_rcp = -1;
+    GLint flow_prev = -1, flow_curr = -1, flow_rcp = -1;
+    GLint mb_src = -1, mb_flow = -1, mb_str = -1;
+    GLint fg_prev = -1, fg_curr = -1, fg_flow = -1;
+    GLint cas_src = -1, cas_rect = -1, cas_clamp = -1, cas_rcp = -1, cas_sharp = -1;
 } g_loc;
 
 bool init() {
     if (g_init || g_failed) return g_init;
+    p_blit = glapi::build_program("blit", kFullscreenVs, kBlitFs);
     p_bright = glapi::build_program("bloom bright pass", kFullscreenVs, kBrightFs);
     p_blur = glapi::build_program("blur", kFullscreenVs, kBlurFs);
     p_composite = glapi::build_program("composite", kFullscreenVs, kCompositeFs);
     p_fxaa = glapi::build_program("FXAA", kFullscreenVs, kFxaaFs);
     p_ssao = glapi::build_program("SSAO", kFullscreenVs, kSsaoFs);
-    if (!p_bright || !p_blur || !p_composite || !p_fxaa || !p_ssao) {
+    p_cas = glapi::build_program("CAS", kFullscreenVs, kCasFs);
+    p_ssr = glapi::build_program("SSR", kFullscreenVs, kSsrFs);
+    p_rays = glapi::build_program("God Rays", kFullscreenVs, kGodRaysFs);
+    p_dof = glapi::build_program("Depth of Field", kFullscreenVs, kDofFs);
+    p_auto_exp = glapi::build_program("Auto Exposure", kFullscreenVs, kAutoExpFs);
+    p_fsr = glapi::build_program("FSR 1.0 EASU", kFullscreenVs, kFsrEasuFsClean);
+    p_smaa_edge = glapi::build_program("SMAA Edge", kFullscreenVs, kSmaaEdgeFs);
+    p_smaa_blend = glapi::build_program("SMAA Blend", kFullscreenVs, kSmaaBlendFs);
+    p_taa = glapi::build_program("TAA", kFullscreenVs, kTaaFs);
+    p_flow = glapi::build_program("Optical Flow", kFullscreenVs, kFlowFs);
+    p_mblur = glapi::build_program("Motion Blur", kFullscreenVs, kMotionBlurFs);
+    p_fg = glapi::build_program("Frame Gen Interp", kFullscreenVs, kFgInterpFs);
+
+    if (!p_blit || !p_bright || !p_blur || !p_composite || !p_fxaa || !p_ssao || !p_cas ||
+        !p_ssr || !p_rays || !p_dof || !p_auto_exp || !p_fsr || !p_smaa_edge || !p_smaa_blend ||
+        !p_taa || !p_flow || !p_mblur || !p_fg) {
         std::cerr << "[Post] shaders unavailable, post-processing disabled\n";
         g_failed = true;
         return false;
     }
+
     auto u = [](GLuint p, const char* n) { return gl.GetUniformLocation(p, n); };
+    g_loc.blit_src = u(p_blit, "u_src");
+    g_loc.blit_rect = u(p_blit, "u_rect");
+    g_loc.blit_clamp = u(p_blit, "u_clamp");
+
     g_loc.bright_src = u(p_bright, "u_src");
     g_loc.bright_rect = u(p_bright, "u_rect");
     g_loc.bright_clamp = u(p_bright, "u_clamp");
@@ -279,22 +787,100 @@ bool init() {
     g_loc.ssao_proj = u(p_ssao, "u_proj");
     g_loc.ssao_zrf = u(p_ssao, "u_zrf");
     g_loc.ssao_texel = u(p_ssao, "u_texel");
+
+    g_loc.ssr_scene = u(p_ssr, "u_scene");
+    g_loc.ssr_depth = u(p_ssr, "u_depth");
+    g_loc.ssr_rect = u(p_ssr, "u_rect");
+    g_loc.ssr_clamp = u(p_ssr, "u_clamp");
+    g_loc.ssr_region = u(p_ssr, "u_region");
+    g_loc.ssr_proj = u(p_ssr, "u_proj");
+    g_loc.ssr_zrf = u(p_ssr, "u_zrf");
+    g_loc.ssr_texel = u(p_ssr, "u_texel");
+
+    g_loc.rays_scene = u(p_rays, "u_scene");
+    g_loc.rays_depth = u(p_rays, "u_depth");
+    g_loc.rays_rect = u(p_rays, "u_rect");
+    g_loc.rays_clamp = u(p_rays, "u_clamp");
+    g_loc.rays_region = u(p_rays, "u_region");
+
+    g_loc.dof_scene = u(p_dof, "u_scene");
+    g_loc.dof_depth = u(p_dof, "u_depth");
+    g_loc.dof_rect = u(p_dof, "u_rect");
+    g_loc.dof_clamp = u(p_dof, "u_clamp");
+    g_loc.dof_region = u(p_dof, "u_region");
+    g_loc.dof_proj = u(p_dof, "u_proj");
+    g_loc.dof_zrf = u(p_dof, "u_zrf");
+    g_loc.dof_texel = u(p_dof, "u_texel");
+    g_loc.dof_focus = u(p_dof, "u_focus");
+    g_loc.dof_str = u(p_dof, "u_strength");
+
+    g_loc.ae_src = u(p_auto_exp, "u_src");
+    g_loc.ae_rect = u(p_auto_exp, "u_rect");
+    g_loc.ae_clamp = u(p_auto_exp, "u_clamp");
+
     g_loc.comp_scene = u(p_composite, "u_scene");
     g_loc.comp_bloom = u(p_composite, "u_bloom");
     g_loc.comp_ao = u(p_composite, "u_ao");
+    g_loc.comp_ssr = u(p_composite, "u_ssr");
+    g_loc.comp_rays = u(p_composite, "u_rays");
+    g_loc.comp_luma = u(p_composite, "u_luma");
     g_loc.comp_rect = u(p_composite, "u_scene_rect");
     g_loc.comp_clamp = u(p_composite, "u_scene_clamp");
     g_loc.comp_ao_k = u(p_composite, "u_ao_k");
     g_loc.comp_bloom_k = u(p_composite, "u_bloom_k");
+    g_loc.comp_ssr_k = u(p_composite, "u_ssr_k");
+    g_loc.comp_rays_k = u(p_composite, "u_rays_k");
     g_loc.comp_radial = u(p_composite, "u_radial");
     g_loc.comp_exp = u(p_composite, "u_exposure");
     g_loc.comp_gamma = u(p_composite, "u_gamma");
     g_loc.comp_sat = u(p_composite, "u_saturation");
     g_loc.comp_tm = u(p_composite, "u_tonemap");
+    g_loc.comp_ae = u(p_composite, "u_auto_exp");
+
+    g_loc.fsr_src = u(p_fsr, "u_src");
+    g_loc.fsr_rect = u(p_fsr, "u_rect");
+    g_loc.fsr_clamp = u(p_fsr, "u_clamp");
+    g_loc.fsr_src_size = u(p_fsr, "u_src_size");
+    g_loc.fsr_rcp = u(p_fsr, "u_rcp");
+
     g_loc.fxaa_src = u(p_fxaa, "u_src");
     g_loc.fxaa_rect = u(p_fxaa, "u_rect");
     g_loc.fxaa_clamp = u(p_fxaa, "u_clamp");
     g_loc.fxaa_rcp = u(p_fxaa, "u_rcp");
+
+    g_loc.smaa_e_src = u(p_smaa_edge, "u_src");
+    g_loc.smaa_e_rect = u(p_smaa_edge, "u_rect");
+    g_loc.smaa_e_clamp = u(p_smaa_edge, "u_clamp");
+    g_loc.smaa_e_rcp = u(p_smaa_edge, "u_rcp");
+
+    g_loc.smaa_b_src = u(p_smaa_blend, "u_src");
+    g_loc.smaa_b_edge = u(p_smaa_blend, "u_edge");
+    g_loc.smaa_b_rect = u(p_smaa_blend, "u_rect");
+    g_loc.smaa_b_clamp = u(p_smaa_blend, "u_clamp");
+    g_loc.smaa_b_rcp = u(p_smaa_blend, "u_rcp");
+
+    g_loc.taa_curr = u(p_taa, "u_curr");
+    g_loc.taa_hist = u(p_taa, "u_hist");
+    g_loc.taa_rcp = u(p_taa, "u_rcp");
+
+    g_loc.flow_prev = u(p_flow, "u_prev");
+    g_loc.flow_curr = u(p_flow, "u_curr");
+    g_loc.flow_rcp = u(p_flow, "u_rcp");
+
+    g_loc.mb_src = u(p_mblur, "u_src");
+    g_loc.mb_flow = u(p_mblur, "u_flow");
+    g_loc.mb_str = u(p_mblur, "u_strength");
+
+    g_loc.fg_prev = u(p_fg, "u_prev");
+    g_loc.fg_curr = u(p_fg, "u_curr");
+    g_loc.fg_flow = u(p_fg, "u_flow");
+
+    g_loc.cas_src = u(p_cas, "u_src");
+    g_loc.cas_rect = u(p_cas, "u_rect");
+    g_loc.cas_clamp = u(p_cas, "u_clamp");
+    g_loc.cas_rcp = u(p_cas, "u_rcp");
+    g_loc.cas_sharp = u(p_cas, "u_sharp");
+
     gl.GenVertexArrays(1, &g_vao);
     const uint32_t black = 0xFF000000u;
     gl.GenTextures(1, &g_black);
@@ -310,26 +896,41 @@ bool init() {
     return true;
 }
 
-void draw_fullscreen(GLuint tex0, GLuint tex1 = 0, GLuint tex2 = 0) {
-    gl.ActiveTexture(GL_TEXTURE0);
-    gl.BindTexture(GL_TEXTURE_2D, tex0);
-    if (tex1) {
-        gl.ActiveTexture(GL_TEXTURE1);
-        gl.BindTexture(GL_TEXTURE_2D, tex1);
-    }
-    if (tex2) {
-        gl.ActiveTexture(GL_TEXTURE2);
-        gl.BindTexture(GL_TEXTURE_2D, tex2);
+void draw_fullscreen(GLuint tex0, GLuint tex1 = 0, GLuint tex2 = 0, GLuint tex3 = 0, GLuint tex4 = 0, GLuint tex5 = 0) {
+    const GLuint texs[6] = {tex0, tex1, tex2, tex3, tex4, tex5};
+    for (int i = 0; i < 6; ++i) {
+        if (texs[i]) {
+            gl.ActiveTexture(GL_TEXTURE0 + i);
+            gl.BindTexture(GL_TEXTURE_2D, texs[i]);
+        }
     }
     gl.ActiveTexture(GL_TEXTURE0);
     gl.DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+void draw_blit_to_screen(GLuint tex, int vx, int vy, int vw, int vh) {
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.Viewport(vx, vy, vw, vh);
+    gl.UseProgram(p_blit);
+    gl.Uniform1i(g_loc.blit_src, 0);
+    gl.Uniform4f(g_loc.blit_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+    gl.Uniform4f(g_loc.blit_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
+    draw_fullscreen(tex);
+}
+
 }  // namespace
 
+bool needs_depth(const gfx::GfxConfig& c) {
+    return (c.ssao && c.ssao_strength > 0) || (c.dof && c.dof_strength > 0) ||
+           (c.god_rays && c.god_rays_strength > 0) || (c.ssr && c.ssr_strength > 0);
+}
+
 bool wanted(const gfx::GfxConfig& c) {
-    return !g_failed && (c.fxaa || c.bloom || (c.ssao && c.ssao_strength > 0) || c.radial_blur || c.tonemap || c.exposure != 100 || c.gamma != 100 ||
-                         c.saturation != 100);
+    return !g_failed && (c.sharpness > 0 || c.fxaa || c.aa_mode > 0 || c.upscaler > 0 || c.frame_gen > 0 ||
+                         c.hdr_pipeline || c.auto_exposure || c.bloom || (c.ssao && c.ssao_strength > 0) ||
+                         (c.motion_blur && c.motion_blur_strength > 0) || (c.dof && c.dof_strength > 0) ||
+                         (c.god_rays && c.god_rays_strength > 0) || (c.ssr && c.ssr_strength > 0) ||
+                         c.radial_blur || c.tonemap || c.exposure != 100 || c.gamma != 100 || c.saturation != 100);
 }
 
 void present(unsigned src_tex, int efb_w, int efb_h, const SceneDepth& depth, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
@@ -342,125 +943,543 @@ void present(unsigned src_tex, int efb_w, int efb_h, const SceneDepth& depth, in
     gl.ColorMask(1, 1, 1, 1);
     gl.BindVertexArray(g_vao);
 
-    const float inv_w = 1.0f / float(std::max(1, efb_w));
-    const float inv_h = 1.0f / float(std::max(1, efb_h));
-    const float rx = float(sx) * inv_w, ry = float(sy) * inv_h;
-    const float rw = float(sw) * inv_w, rh = float(sh) * inv_h;
-    const float cmin_u = rx + 0.5f * inv_w, cmin_v = ry + 0.5f * inv_h;
-    const float cmax_u = rx + rw - 0.5f * inv_w, cmax_v = ry + rh - 0.5f * inv_h;
+    float inv_w = 1.0f / float(std::max(1, efb_w));
+    float inv_h = 1.0f / float(std::max(1, efb_h));
+    float rx = float(sx) * inv_w, ry = float(sy) * inv_h;
+    float rw = float(sw) * inv_w, rh = float(sh) * inv_h;
+    float cmin_u = rx + 0.5f * inv_w, cmin_v = ry + 0.5f * inv_h;
+    float cmax_u = rx + rw - 0.5f * inv_w, cmax_v = ry + rh - 0.5f * inv_h;
 
-    const bool use_bloom = c.bloom && c.bloom_strength > 0;
-    const bool use_ao = c.ssao && c.ssao_strength > 0 && depth.valid && depth.tex;
-    const bool need_comp = use_bloom || use_ao || c.radial_blur || c.tonemap ||
-                           c.exposure != 100 || c.gamma != 100 || c.saturation != 100;
+    const int aa = (c.aa_mode > 0) ? c.aa_mode : (c.fxaa ? 1 : 0);
+    const bool use_fsr = (c.upscaler == 1);
+    const bool use_fxaa = (aa == 1);
+    const bool use_smaa = (aa == 2 || aa == 4);
+    const bool use_taa = (aa == 3 || aa == 4);
+    const bool use_fg = (c.frame_gen != 0);
+    const bool use_mblur = (c.motion_blur != 0 && c.motion_blur_strength > 0);
+    const bool use_cas = (c.sharpness > 0);
 
-    if (!need_comp && c.fxaa) {
+    const bool has_depth = depth.valid && depth.tex;
+    const bool use_bloom = (c.bloom && c.bloom_strength > 0);
+    const bool use_ao = (c.ssao && c.ssao_strength > 0 && has_depth);
+    const bool use_ssr = (c.ssr && c.ssr_strength > 0 && has_depth);
+    const bool use_rays = (c.god_rays && c.god_rays_strength > 0 && has_depth);
+    const bool use_dof = (c.dof && c.dof_strength > 0 && has_depth);
+    const bool use_ae = (c.auto_exposure != 0);
+    const bool use_hdr = (c.hdr_pipeline != 0);
+
+    const bool need_comp = use_bloom || use_ao || use_ssr || use_rays || use_ae || use_hdr ||
+                           c.radial_blur || c.tonemap || c.exposure != 100 || c.gamma != 100 || c.saturation != 100;
+
+    // 1. Optional Depth of Field on EFB crop
+    GLuint scene_tex = src_tex;
+    if (use_dof) {
+        t_dof.ensure(sw, sh, use_hdr ? GL_RGBA16F : GL_RGBA8, GL_RGBA, use_hdr ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE);
+        gl.UseProgram(p_dof);
+        gl.Uniform1i(g_loc.dof_scene, 0);
+        gl.Uniform1i(g_loc.dof_depth, 1);
+        gl.Uniform4f(g_loc.dof_rect, rx, ry, rw, rh);
+        gl.Uniform4f(g_loc.dof_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
+        gl.Uniform4i(g_loc.dof_region, sx, sy, sw, sh);
+        gl.Uniform4f(g_loc.dof_proj, depth.p0, depth.p2, depth.p4, depth.p5);
+        gl.Uniform2f(g_loc.dof_zrf, depth.zr, depth.zf);
+        gl.Uniform2f(g_loc.dof_texel, 1.0f / float(std::max(1, sw)), 1.0f / float(std::max(1, sh)));
+        gl.Uniform1f(g_loc.dof_focus, float(c.dof_focus) * 0.5f);
+        gl.Uniform1f(g_loc.dof_str, float(c.dof_strength) / 100.0f);
+        t_dof.bind_output();
+        draw_fullscreen(src_tex, depth.tex);
+        scene_tex = t_dof.tex;
+        inv_w = 1.0f / float(t_dof.w);
+        inv_h = 1.0f / float(t_dof.h);
+        rx = ry = 0.0f;
+        rw = rh = 1.0f;
+        cmin_u = 0.5f * inv_w;
+        cmin_v = 0.5f * inv_h;
+        cmax_u = 1.0f - 0.5f * inv_w;
+        cmax_v = 1.0f - 0.5f * inv_h;
+    } else {
+        t_dof.destroy();
+    }
+
+    // 2. Bloom / SSAO / SSR / God Rays / Auto-Exposure + Composite
+    const GLenum hdr_ifmt = use_hdr ? GL_RGBA16F : GL_RGBA8;
+    const GLenum hdr_type = use_hdr ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
+    const bool post_after_comp = use_fsr || use_taa || use_smaa || use_fxaa || use_mblur || use_cas || use_fg;
+
+    GLuint cur_tex = scene_tex;
+    float cur_rx = rx, cur_ry = ry, cur_rw = rw, cur_rh = rh;
+    float cur_cmin_u = cmin_u, cur_cmin_v = cmin_v, cur_cmax_u = cmax_u, cur_cmax_v = cmax_v;
+    float cur_rcp_x = inv_w, cur_rcp_y = inv_h;
+    int cur_w = sw, cur_h = sh;
+
+    if (need_comp) {
+        GLuint bloom = g_black;
+        if (use_bloom) {
+            const int bw = std::max(1, sw / 4), bh = std::max(1, sh / 4);
+            t_bloom_a.ensure(bw, bh, hdr_ifmt, GL_RGBA, hdr_type);
+            t_bloom_b.ensure(bw, bh, hdr_ifmt, GL_RGBA, hdr_type);
+            gl.UseProgram(p_bright);
+            gl.Uniform1i(g_loc.bright_src, 0);
+            gl.Uniform4f(g_loc.bright_rect, rx, ry, rw, rh);
+            gl.Uniform4f(g_loc.bright_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
+            gl.Uniform2f(g_loc.bright_texel, inv_w, inv_h);
+            gl.Uniform1f(g_loc.bright_thresh, float(c.bloom_threshold) / 100.0f);
+            t_bloom_a.bind_output();
+            draw_fullscreen(scene_tex);
+            gl.UseProgram(p_blur);
+            gl.Uniform1i(g_loc.blur_src, 0);
+            for (int pass = 0; pass < 2; ++pass) {
+                const float spread = float(pass + 1);
+                gl.Uniform2f(g_loc.blur_dir, spread / float(bw), 0.0f);
+                t_bloom_b.bind_output();
+                draw_fullscreen(t_bloom_a.tex);
+                gl.Uniform2f(g_loc.blur_dir, 0.0f, spread / float(bh));
+                t_bloom_a.bind_output();
+                draw_fullscreen(t_bloom_b.tex);
+            }
+            bloom = t_bloom_a.tex;
+        } else {
+            t_bloom_a.destroy();
+            t_bloom_b.destroy();
+        }
+
+        GLuint ao = g_white;
+        if (use_ao) {
+            const int aw = std::max(1, sw / 2), ah = std::max(1, sh / 2);
+            t_ao_a.ensure(aw, ah, GL_R8, GL_RED);
+            t_ao_b.ensure(aw, ah, GL_R8, GL_RED);
+            gl.UseProgram(p_ssao);
+            gl.Uniform1i(g_loc.ssao_depth, 0);
+            gl.Uniform4i(g_loc.ssao_region, sx, sy, sw, sh);
+            gl.Uniform4f(g_loc.ssao_proj, depth.p0, depth.p2, depth.p4, depth.p5);
+            gl.Uniform2f(g_loc.ssao_zrf, depth.zr, depth.zf);
+            gl.Uniform2f(g_loc.ssao_texel, 1.0f / float(aw), 1.0f / float(ah));
+            t_ao_a.bind_output();
+            draw_fullscreen(depth.tex);
+            gl.UseProgram(p_blur);
+            gl.Uniform1i(g_loc.blur_src, 0);
+            gl.Uniform2f(g_loc.blur_dir, 1.0f / float(aw), 0.0f);
+            t_ao_b.bind_output();
+            draw_fullscreen(t_ao_a.tex);
+            gl.Uniform2f(g_loc.blur_dir, 0.0f, 1.0f / float(ah));
+            t_ao_a.bind_output();
+            draw_fullscreen(t_ao_b.tex);
+            ao = t_ao_a.tex;
+        } else {
+            t_ao_a.destroy();
+            t_ao_b.destroy();
+        }
+
+        GLuint ssr = g_black;
+        if (use_ssr) {
+            const int rw2 = std::max(1, sw / 2), rh2 = std::max(1, sh / 2);
+            t_ssr.ensure(rw2, rh2, hdr_ifmt, GL_RGBA, hdr_type);
+            gl.UseProgram(p_ssr);
+            gl.Uniform1i(g_loc.ssr_scene, 0);
+            gl.Uniform1i(g_loc.ssr_depth, 1);
+            gl.Uniform4f(g_loc.ssr_rect, rx, ry, rw, rh);
+            gl.Uniform4f(g_loc.ssr_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
+            gl.Uniform4i(g_loc.ssr_region, sx, sy, sw, sh);
+            gl.Uniform4f(g_loc.ssr_proj, depth.p0, depth.p2, depth.p4, depth.p5);
+            gl.Uniform2f(g_loc.ssr_zrf, depth.zr, depth.zf);
+            gl.Uniform2f(g_loc.ssr_texel, 1.0f / float(rw2), 1.0f / float(rh2));
+            t_ssr.bind_output();
+            draw_fullscreen(scene_tex, depth.tex);
+            ssr = t_ssr.tex;
+        } else {
+            t_ssr.destroy();
+        }
+
+        GLuint rays = g_black;
+        if (use_rays) {
+            const int rw4 = std::max(1, sw / 4), rh4 = std::max(1, sh / 4);
+            t_rays.ensure(rw4, rh4, hdr_ifmt, GL_RGBA, hdr_type);
+            gl.UseProgram(p_rays);
+            gl.Uniform1i(g_loc.rays_scene, 0);
+            gl.Uniform1i(g_loc.rays_depth, 1);
+            gl.Uniform4f(g_loc.rays_rect, rx, ry, rw, rh);
+            gl.Uniform4f(g_loc.rays_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
+            gl.Uniform4i(g_loc.rays_region, sx, sy, sw, sh);
+            t_rays.bind_output();
+            draw_fullscreen(scene_tex, depth.tex);
+            rays = t_rays.tex;
+        } else {
+            t_rays.destroy();
+        }
+
+        GLuint luma = g_white;
+        if (use_ae) {
+            t_luma.ensure(8, 8, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
+            gl.UseProgram(p_auto_exp);
+            gl.Uniform1i(g_loc.ae_src, 0);
+            gl.Uniform4f(g_loc.ae_rect, rx, ry, rw, rh);
+            gl.Uniform4f(g_loc.ae_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
+            t_luma.bind_output();
+            draw_fullscreen(scene_tex);
+            luma = t_luma.tex;
+        } else {
+            t_luma.destroy();
+        }
+
+        gl.UseProgram(p_composite);
+        gl.Uniform1i(g_loc.comp_scene, 0);
+        gl.Uniform1i(g_loc.comp_bloom, 1);
+        gl.Uniform1i(g_loc.comp_ao, 2);
+        gl.Uniform1i(g_loc.comp_ssr, 3);
+        gl.Uniform1i(g_loc.comp_rays, 4);
+        gl.Uniform1i(g_loc.comp_luma, 5);
+        gl.Uniform4f(g_loc.comp_rect, rx, ry, rw, rh);
+        gl.Uniform4f(g_loc.comp_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
+        gl.Uniform1f(g_loc.comp_ao_k, ao != g_white ? std::min(float(c.ssao_strength) / 100.0f, 2.0f) * 0.5f : 0.0f);
+        gl.Uniform1f(g_loc.comp_bloom_k, use_bloom ? float(c.bloom_strength) / 100.0f : 0.0f);
+        gl.Uniform1f(g_loc.comp_ssr_k, use_ssr ? float(c.ssr_strength) / 100.0f : 0.0f);
+        gl.Uniform1f(g_loc.comp_rays_k, use_rays ? float(c.god_rays_strength) / 100.0f : 0.0f);
+        gl.Uniform1f(g_loc.comp_radial, c.radial_blur ? float(c.radial_strength) / 100.0f * 0.12f : 0.0f);
+        gl.Uniform1f(g_loc.comp_exp, float(c.exposure) / 100.0f);
+        gl.Uniform1f(g_loc.comp_gamma, std::max(0.1f, float(c.gamma) / 100.0f));
+        gl.Uniform1f(g_loc.comp_sat, float(c.saturation) / 100.0f);
+        gl.Uniform1i(g_loc.comp_tm, c.tonemap);
+        gl.Uniform1i(g_loc.comp_ae, use_ae ? 1 : 0);
+
+        if (post_after_comp) {
+            const int comp_w = use_fsr ? sw : vw;
+            const int comp_h = use_fsr ? sh : vh;
+            t_ldr.ensure(comp_w, comp_h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+            t_ldr.bind_output();
+            draw_fullscreen(scene_tex, bloom, ao, ssr, rays, luma);
+            cur_tex = t_ldr.tex;
+            cur_w = comp_w;
+            cur_h = comp_h;
+            cur_rx = cur_ry = 0.0f;
+            cur_rw = cur_rh = 1.0f;
+            cur_rcp_x = 1.0f / float(comp_w);
+            cur_rcp_y = 1.0f / float(comp_h);
+            cur_cmin_u = 0.5f * cur_rcp_x;
+            cur_cmin_v = 0.5f * cur_rcp_y;
+            cur_cmax_u = 1.0f - cur_cmin_u;
+            cur_cmax_v = 1.0f - cur_cmin_v;
+        } else {
+            t_ldr.destroy();
+            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl.Viewport(vx, vy, vw, vh);
+            draw_fullscreen(scene_tex, bloom, ao, ssr, rays, luma);
+            return;
+        }
+    } else {
         t_bloom_a.destroy();
         t_bloom_b.destroy();
         t_ao_a.destroy();
         t_ao_b.destroy();
-        t_ldr.destroy();
+        t_ssr.destroy();
+        t_rays.destroy();
+        t_luma.destroy();
+    }
+
+    // 3. Spatial Upscaling (AMD FSR 1.0 EASU)
+    if (use_fsr) {
+        const bool more_passes = use_taa || use_smaa || use_fxaa || use_mblur || use_cas || use_fg;
+        gl.UseProgram(p_fsr);
+        gl.Uniform1i(g_loc.fsr_src, 0);
+        gl.Uniform4f(g_loc.fsr_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+        gl.Uniform4f(g_loc.fsr_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        gl.Uniform2f(g_loc.fsr_src_size, float(cur_w), float(cur_h));
+        gl.Uniform2f(g_loc.fsr_rcp, cur_rcp_x, cur_rcp_y);
+        if (more_passes) {
+            t_fsr.ensure(vw, vh);
+            t_fsr.bind_output();
+            draw_fullscreen(cur_tex);
+            cur_tex = t_fsr.tex;
+            cur_w = vw;
+            cur_h = vh;
+            cur_rx = cur_ry = 0.0f;
+            cur_rw = cur_rh = 1.0f;
+            cur_rcp_x = 1.0f / float(vw);
+            cur_rcp_y = 1.0f / float(vh);
+            cur_cmin_u = 0.5f * cur_rcp_x;
+            cur_cmin_v = 0.5f * cur_rcp_y;
+            cur_cmax_u = 1.0f - cur_cmin_u;
+            cur_cmax_v = 1.0f - cur_cmin_v;
+        } else {
+            t_fsr.destroy();
+            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl.Viewport(vx, vy, vw, vh);
+            draw_fullscreen(cur_tex);
+            return;
+        }
+    } else {
+        t_fsr.destroy();
+    }
+
+    // Ensure viewport-sized full-UV texture before TAA/MotionBlur/FG if still pointing at raw EFB crop
+    auto ensure_viewport_tex = [&](Target& scratch) {
+        if (cur_w != vw || cur_h != vh || cur_rx != 0.0f || cur_ry != 0.0f || cur_rw != 1.0f || cur_rh != 1.0f) {
+            scratch.ensure(vw, vh);
+            scratch.bind_output();
+            gl.UseProgram(p_blit);
+            gl.Uniform1i(g_loc.blit_src, 0);
+            gl.Uniform4f(g_loc.blit_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+            gl.Uniform4f(g_loc.blit_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+            draw_fullscreen(cur_tex);
+            cur_tex = scratch.tex;
+            cur_w = vw;
+            cur_h = vh;
+            cur_rx = cur_ry = 0.0f;
+            cur_rw = cur_rh = 1.0f;
+            cur_rcp_x = 1.0f / float(vw);
+            cur_rcp_y = 1.0f / float(vh);
+            cur_cmin_u = 0.5f * cur_rcp_x;
+            cur_cmin_v = 0.5f * cur_rcp_y;
+            cur_cmax_u = 1.0f - cur_cmin_u;
+            cur_cmax_v = 1.0f - cur_cmin_v;
+        }
+    };
+
+    // 4. Temporal Anti-Aliasing (TAA)
+    if (use_taa) {
+        ensure_viewport_tex(t_ldr);
+        const bool size_changed = (t_taa_hist.w != vw || t_taa_hist.h != vh);
+        t_taa_hist.ensure(vw, vh);
+        t_taa_out.ensure(vw, vh);
+        if (!g_taa_has_hist || size_changed) {
+            t_taa_hist.bind_output();
+            gl.UseProgram(p_blit);
+            gl.Uniform1i(g_loc.blit_src, 0);
+            gl.Uniform4f(g_loc.blit_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+            gl.Uniform4f(g_loc.blit_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
+            draw_fullscreen(cur_tex);
+            g_taa_has_hist = true;
+        }
+        gl.UseProgram(p_taa);
+        gl.Uniform1i(g_loc.taa_curr, 0);
+        gl.Uniform1i(g_loc.taa_hist, 1);
+        gl.Uniform2f(g_loc.taa_rcp, cur_rcp_x, cur_rcp_y);
+        t_taa_out.bind_output();
+        draw_fullscreen(cur_tex, t_taa_hist.tex);
+        std::swap(t_taa_hist, t_taa_out);
+        cur_tex = t_taa_hist.tex;
+    } else {
+        t_taa_hist.destroy();
+        t_taa_out.destroy();
+        g_taa_has_hist = false;
+    }
+
+    // 5. Morphological Anti-Aliasing (SMAA or FXAA)
+    if (use_smaa) {
+        t_smaa_edge.ensure(cur_w, cur_h, GL_RG8, GL_RG);
+        gl.UseProgram(p_smaa_edge);
+        gl.Uniform1i(g_loc.smaa_e_src, 0);
+        gl.Uniform4f(g_loc.smaa_e_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+        gl.Uniform4f(g_loc.smaa_e_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        gl.Uniform2f(g_loc.smaa_e_rcp, cur_rcp_x, cur_rcp_y);
+        t_smaa_edge.bind_output();
+        draw_fullscreen(cur_tex);
+
+        const bool more_passes = use_mblur || use_cas || use_fg;
+        gl.UseProgram(p_smaa_blend);
+        gl.Uniform1i(g_loc.smaa_b_src, 0);
+        gl.Uniform1i(g_loc.smaa_b_edge, 1);
+        gl.Uniform4f(g_loc.smaa_b_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+        gl.Uniform4f(g_loc.smaa_b_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        gl.Uniform2f(g_loc.smaa_b_rcp, 1.0f / float(t_smaa_edge.w), 1.0f / float(t_smaa_edge.h));
+        if (more_passes) {
+            t_smaa_out.ensure(vw, vh);
+            t_smaa_out.bind_output();
+            draw_fullscreen(cur_tex, t_smaa_edge.tex);
+            cur_tex = t_smaa_out.tex;
+            cur_w = vw;
+            cur_h = vh;
+            cur_rx = cur_ry = 0.0f;
+            cur_rw = cur_rh = 1.0f;
+            cur_rcp_x = 1.0f / float(vw);
+            cur_rcp_y = 1.0f / float(vh);
+            cur_cmin_u = 0.5f * cur_rcp_x;
+            cur_cmin_v = 0.5f * cur_rcp_y;
+            cur_cmax_u = 1.0f - cur_cmin_u;
+            cur_cmax_v = 1.0f - cur_cmin_v;
+        } else {
+            t_smaa_out.destroy();
+            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl.Viewport(vx, vy, vw, vh);
+            draw_fullscreen(cur_tex, t_smaa_edge.tex);
+            return;
+        }
+    } else if (use_fxaa) {
+        t_smaa_edge.destroy();
+        const bool more_passes = use_mblur || use_cas || use_fg;
         gl.UseProgram(p_fxaa);
         gl.Uniform1i(g_loc.fxaa_src, 0);
-        gl.Uniform4f(g_loc.fxaa_rect, rx, ry, rw, rh);
-        gl.Uniform4f(g_loc.fxaa_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
-        gl.Uniform2f(g_loc.fxaa_rcp, inv_w, inv_h);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
-        gl.Viewport(vx, vy, vw, vh);
-        draw_fullscreen(src_tex);
+        gl.Uniform4f(g_loc.fxaa_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+        gl.Uniform4f(g_loc.fxaa_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        gl.Uniform2f(g_loc.fxaa_rcp, cur_rcp_x, cur_rcp_y);
+        if (more_passes) {
+            t_smaa_out.ensure(vw, vh);
+            t_smaa_out.bind_output();
+            draw_fullscreen(cur_tex);
+            cur_tex = t_smaa_out.tex;
+            cur_w = vw;
+            cur_h = vh;
+            cur_rx = cur_ry = 0.0f;
+            cur_rw = cur_rh = 1.0f;
+            cur_rcp_x = 1.0f / float(vw);
+            cur_rcp_y = 1.0f / float(vh);
+            cur_cmin_u = 0.5f * cur_rcp_x;
+            cur_cmin_v = 0.5f * cur_rcp_y;
+            cur_cmax_u = 1.0f - cur_cmin_u;
+            cur_cmax_v = 1.0f - cur_cmin_v;
+        } else {
+            t_smaa_out.destroy();
+            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl.Viewport(vx, vy, vw, vh);
+            draw_fullscreen(cur_tex);
+            return;
+        }
+    } else {
+        t_smaa_edge.destroy();
+        t_smaa_out.destroy();
+    }
+
+    // 6. Optical Flow + Motion Blur
+    if (use_mblur) {
+        ensure_viewport_tex(t_ldr);
+        const int fw = std::max(1, vw / 4), fh = std::max(1, vh / 4);
+        const bool fg_resized = (t_fg_prev.w != vw || t_fg_prev.h != vh);
+        if (g_fg_has_prev && !fg_resized && t_fg_prev.tex) {
+            t_flow.ensure(fw, fh, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
+            gl.UseProgram(p_flow);
+            gl.Uniform1i(g_loc.flow_prev, 0);
+            gl.Uniform1i(g_loc.flow_curr, 1);
+            gl.Uniform2f(g_loc.flow_rcp, 1.0f / float(fw), 1.0f / float(fh));
+            t_flow.bind_output();
+            draw_fullscreen(t_fg_prev.tex, cur_tex);
+
+            t_mblur.ensure(vw, vh);
+            gl.UseProgram(p_mblur);
+            gl.Uniform1i(g_loc.mb_src, 0);
+            gl.Uniform1i(g_loc.mb_flow, 1);
+            gl.Uniform1f(g_loc.mb_str, float(c.motion_blur_strength) / 100.0f);
+            t_mblur.bind_output();
+            draw_fullscreen(cur_tex, t_flow.tex);
+            if (!use_fg) {
+                t_fg_prev.ensure(vw, vh);
+                t_fg_prev.bind_output();
+                gl.UseProgram(p_blit);
+                gl.Uniform1i(g_loc.blit_src, 0);
+                gl.Uniform4f(g_loc.blit_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+                gl.Uniform4f(g_loc.blit_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
+                draw_fullscreen(cur_tex);
+            }
+            cur_tex = t_mblur.tex;
+        } else if (!use_fg) {
+            t_fg_prev.ensure(vw, vh);
+            t_fg_prev.bind_output();
+            gl.UseProgram(p_blit);
+            gl.Uniform1i(g_loc.blit_src, 0);
+            gl.Uniform4f(g_loc.blit_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+            gl.Uniform4f(g_loc.blit_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
+            draw_fullscreen(cur_tex);
+            g_fg_has_prev = true;
+        }
+    } else {
+        t_mblur.destroy();
+    }
+
+    // 7. Sharpening (AMD FidelityFX CAS) + Final / Frame Gen Staging
+    if (use_fg) {
+        t_fg_curr.ensure(vw, vh);
+        t_fg_curr.bind_output();
+        if (use_cas) {
+            gl.UseProgram(p_cas);
+            gl.Uniform1i(g_loc.cas_src, 0);
+            gl.Uniform4f(g_loc.cas_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+            gl.Uniform4f(g_loc.cas_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+            gl.Uniform2f(g_loc.cas_rcp, cur_rcp_x, cur_rcp_y);
+            gl.Uniform1f(g_loc.cas_sharp, float(c.sharpness) / 100.0f);
+        } else {
+            gl.UseProgram(p_blit);
+            gl.Uniform1i(g_loc.blit_src, 0);
+            gl.Uniform4f(g_loc.blit_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+            gl.Uniform4f(g_loc.blit_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        }
+        draw_fullscreen(cur_tex);
+
+        if (g_fg_has_prev && t_fg_prev.w == vw && t_fg_prev.h == vh && t_fg_prev.tex) {
+            const int fw = std::max(1, vw / 4), fh = std::max(1, vh / 4);
+            t_flow.ensure(fw, fh, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
+            gl.UseProgram(p_flow);
+            gl.Uniform1i(g_loc.flow_prev, 0);
+            gl.Uniform1i(g_loc.flow_curr, 1);
+            gl.Uniform2f(g_loc.flow_rcp, 1.0f / float(fw), 1.0f / float(fh));
+            t_flow.bind_output();
+            draw_fullscreen(t_fg_prev.tex, t_fg_curr.tex);
+        } else {
+            draw_blit_to_screen(t_fg_curr.tex, vx, vy, vw, vh);
+            std::swap(t_fg_prev, t_fg_curr);
+            g_fg_has_prev = true;
+        }
         return;
     }
 
-    GLuint bloom = g_black;
-    if (use_bloom) {
-        const int bw = std::max(1, sw / 4), bh = std::max(1, sh / 4);
-        t_bloom_a.ensure(bw, bh);
-        t_bloom_b.ensure(bw, bh);
-        gl.UseProgram(p_bright);
-        gl.Uniform1i(g_loc.bright_src, 0);
-        gl.Uniform4f(g_loc.bright_rect, rx, ry, rw, rh);
-        gl.Uniform4f(g_loc.bright_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
-        gl.Uniform2f(g_loc.bright_texel, inv_w, inv_h);
-        gl.Uniform1f(g_loc.bright_thresh, float(c.bloom_threshold) / 100.0f);
-        t_bloom_a.bind_output();
-        draw_fullscreen(src_tex);
-        gl.UseProgram(p_blur);
-        gl.Uniform1i(g_loc.blur_src, 0);
-        for (int pass = 0; pass < 2; ++pass) {  // two blur rounds: a wide, soft glow
-            const float spread = float(pass + 1);
-            gl.Uniform2f(g_loc.blur_dir, spread / float(bw), 0.0f);
-            t_bloom_b.bind_output();
-            draw_fullscreen(t_bloom_a.tex);
-            gl.Uniform2f(g_loc.blur_dir, 0.0f, spread / float(bh));
-            t_bloom_a.bind_output();
-            draw_fullscreen(t_bloom_b.tex);
-        }
-        bloom = t_bloom_a.tex;
+    if (!use_mblur) {
+        t_flow.destroy();
+        t_fg_prev.destroy();
+        t_fg_curr.destroy();
+        g_fg_has_prev = false;
     } else {
-        t_bloom_a.destroy();
-        t_bloom_b.destroy();
+        t_fg_curr.destroy();
     }
 
-    GLuint ao = g_white;
-    if (use_ao) {
-        const int aw = std::max(1, sw / 2), ah = std::max(1, sh / 2);
-        t_ao_a.ensure(aw, ah, GL_R8, GL_RED);
-        t_ao_b.ensure(aw, ah, GL_R8, GL_RED);
-        gl.UseProgram(p_ssao);
-        gl.Uniform1i(g_loc.ssao_depth, 0);
-        gl.Uniform4i(g_loc.ssao_region, sx, sy, sw, sh);
-        gl.Uniform4f(g_loc.ssao_proj, depth.p0, depth.p2, depth.p4, depth.p5);
-        gl.Uniform2f(g_loc.ssao_zrf, depth.zr, depth.zf);
-        gl.Uniform2f(g_loc.ssao_texel, 1.0f / float(aw), 1.0f / float(ah));
-        t_ao_a.bind_output();
-        draw_fullscreen(depth.tex);
-        gl.UseProgram(p_blur);  // soften the per-pixel noise of the sample pattern
-        gl.Uniform1i(g_loc.blur_src, 0);
-        gl.Uniform2f(g_loc.blur_dir, 1.0f / float(aw), 0.0f);
-        t_ao_b.bind_output();
-        draw_fullscreen(t_ao_a.tex);
-        gl.Uniform2f(g_loc.blur_dir, 0.0f, 1.0f / float(ah));
-        t_ao_a.bind_output();
-        draw_fullscreen(t_ao_b.tex);
-        ao = t_ao_a.tex;
-    } else {
-        t_ao_a.destroy();
-        t_ao_b.destroy();
-    }
-
-    gl.UseProgram(p_composite);
-    gl.Uniform1i(g_loc.comp_scene, 0);
-    gl.Uniform1i(g_loc.comp_bloom, 1);
-    gl.Uniform1i(g_loc.comp_ao, 2);
-    gl.Uniform4f(g_loc.comp_rect, rx, ry, rw, rh);
-    gl.Uniform4f(g_loc.comp_clamp, cmin_u, cmin_v, cmax_u, cmax_v);
-    gl.Uniform1f(g_loc.comp_ao_k, ao != g_white ? std::min(float(c.ssao_strength) / 100.0f, 2.0f) * 0.5f : 0.0f);
-    gl.Uniform1f(g_loc.comp_bloom_k, c.bloom ? float(c.bloom_strength) / 100.0f : 0.0f);
-    gl.Uniform1f(g_loc.comp_radial, c.radial_blur ? float(c.radial_strength) / 100.0f * 0.12f : 0.0f);
-    gl.Uniform1f(g_loc.comp_exp, float(c.exposure) / 100.0f);
-    gl.Uniform1f(g_loc.comp_gamma, std::max(0.1f, float(c.gamma) / 100.0f));
-    gl.Uniform1f(g_loc.comp_sat, float(c.saturation) / 100.0f);
-    gl.Uniform1i(g_loc.comp_tm, c.tonemap);
-    if (c.fxaa) {
-        t_ldr.ensure(vw, vh);
-        t_ldr.bind_output();
-    } else {
-        t_ldr.destroy();
+    if (use_cas) {
+        gl.UseProgram(p_cas);
+        gl.Uniform1i(g_loc.cas_src, 0);
+        gl.Uniform4f(g_loc.cas_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+        gl.Uniform4f(g_loc.cas_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        gl.Uniform2f(g_loc.cas_rcp, cur_rcp_x, cur_rcp_y);
+        gl.Uniform1f(g_loc.cas_sharp, float(c.sharpness) / 100.0f);
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
         gl.Viewport(vx, vy, vw, vh);
-    }
-    draw_fullscreen(src_tex, bloom, ao);
-
-    if (c.fxaa) {
-        gl.UseProgram(p_fxaa);
-        gl.Uniform1i(g_loc.fxaa_src, 0);
-        gl.Uniform4f(g_loc.fxaa_rect, 0.0f, 0.0f, 1.0f, 1.0f);
-        gl.Uniform4f(g_loc.fxaa_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
-        gl.Uniform2f(g_loc.fxaa_rcp, 1.0f / float(t_ldr.w), 1.0f / float(t_ldr.h));
+        draw_fullscreen(cur_tex);
+    } else {
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
         gl.Viewport(vx, vy, vw, vh);
-        draw_fullscreen(t_ldr.tex);
+        gl.UseProgram(p_blit);
+        gl.Uniform1i(g_loc.blit_src, 0);
+        gl.Uniform4f(g_loc.blit_rect, cur_rx, cur_ry, cur_rw, cur_rh);
+        gl.Uniform4f(g_loc.blit_clamp, cur_cmin_u, cur_cmin_v, cur_cmax_u, cur_cmax_v);
+        draw_fullscreen(cur_tex);
     }
+}
+
+bool present_interpolated(int vx, int vy, int vw, int vh, const gfx::GfxConfig& c) {
+    if (!g_init || g_failed || c.frame_gen == 0) return false;
+    if (!g_fg_has_prev || !t_fg_prev.tex || !t_fg_curr.tex || !t_flow.tex) return false;
+    if (t_fg_prev.w != vw || t_fg_prev.h != vh || t_fg_curr.w != vw || t_fg_curr.h != vh) return false;
+    gl.Disable(GL_BLEND);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Disable(GL_CULL_FACE);
+    gl.ColorMask(1, 1, 1, 1);
+    gl.BindVertexArray(g_vao);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.Viewport(vx, vy, vw, vh);
+    gl.UseProgram(p_fg);
+    gl.Uniform1i(g_loc.fg_prev, 0);
+    gl.Uniform1i(g_loc.fg_curr, 1);
+    gl.Uniform1i(g_loc.fg_flow, 2);
+    draw_fullscreen(t_fg_prev.tex, t_fg_curr.tex, t_flow.tex);
+    return true;
+}
+
+void present_final(int vx, int vy, int vw, int vh) {
+    if (!g_init || g_failed || !t_fg_curr.tex) return;
+    gl.Disable(GL_BLEND);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.Disable(GL_CULL_FACE);
+    gl.ColorMask(1, 1, 1, 1);
+    gl.BindVertexArray(g_vao);
+    draw_blit_to_screen(t_fg_curr.tex, vx, vy, vw, vh);
+    std::swap(t_fg_prev, t_fg_curr);
+    g_fg_has_prev = true;
 }
 
 }  // namespace swa::post

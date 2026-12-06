@@ -2,7 +2,7 @@ CXX := g++
 OPT_FLAGS := -fno-semantic-interposition -ffunction-sections -fdata-sections $(PGO_FLAGS)
 CXXFLAGS := -std=c++20 -O3 -march=native -fwrapv $(OPT_FLAGS) -Wall -Wextra -Isrc $(shell pkg-config --cflags freetype2 libpng)
 
-SRCS := src/main.cpp src/dol_loader.cpp src/rso_loader.cpp src/sdk_hle.cpp src/os_sched.cpp src/ios_hle.cpp src/rso_runtime.cpp src/gx.cpp src/gx_gl.cpp src/ax_hle.cpp src/dvd_hle.cpp src/video_sdl.cpp src/profiler.cpp src/gfx_config.cpp src/gx_post.cpp src/ui_graphics_menu.cpp src/ui_option_entry.cpp src/ui_game_assets.cpp src/ui_text.cpp src/logger.cpp $(wildcard src/generated/*.cpp) $(wildcard src/generated_rso/*.cpp)
+SRCS := src/main.cpp src/dol_loader.cpp src/rso_loader.cpp src/sdk_hle.cpp src/os_sched.cpp src/ios_hle.cpp src/rso_runtime.cpp src/gx.cpp src/gx_gl.cpp src/ax_hle.cpp src/dvd_hle.cpp src/video_sdl.cpp src/profiler.cpp src/gfx_config.cpp src/gx_post.cpp src/ui_graphics_menu.cpp src/ui_option_entry.cpp src/ui_game_assets.cpp src/ui_text.cpp src/logger.cpp src/input_remap.cpp src/discord_rpc.cpp src/freecam.cpp $(wildcard src/generated/*.cpp) $(wildcard src/generated_rso/*.cpp)
 OBJS := $(patsubst src/%.cpp,build/%.o,$(SRCS))
 TARGET := build/swa_recomp
 LDFLAGS := -Wl,--gc-sections -ldl -pthread $(shell pkg-config --libs freetype2 libpng) $(PGO_LDFLAGS)

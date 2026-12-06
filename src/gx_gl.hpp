@@ -127,4 +127,13 @@ ClassicState wpad_classic();
 /// Wii Remote pointer from the mouse, in KPAD coordinates ([-1,1], y down).
 bool wpad_pointer(float& x, float& y);
 
+/// Controller rumble, FPS OSD telemetry, and clean F12 screenshot capture.
+void set_rumble(bool on);
+float current_fps();
+float current_frametime_ms();
+void request_screenshot();
+bool in_gameplay_mode();
+void note_loading_io();
+bool is_loading_boost();
+
 }  // namespace swa::gxgl

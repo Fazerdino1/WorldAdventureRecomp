@@ -1,13 +1,16 @@
 #include "ui_graphics_menu.hpp"
 
+#include "freecam.hpp"
 #include "gfx_config.hpp"
 #include "gl_api.hpp"
 #include "gx_gl.hpp"
+#include "input_remap.hpp"
 #include "ui_game_assets.hpp"
 #include "ui_text.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <png.h>
 
 #include <algorithm>
 #include <atomic>
@@ -400,6 +403,53 @@ void text_chrome(float x, float y, const std::string& s, float size, Rgba top, R
 GLuint g_img_tex = 0;
 bool g_img_ok = false, g_img_tried = false;
 constexpr float kImgW = 384.0f, kImgH = 128.0f;
+GLuint g_pad_xbox_tex = 0, g_pad_ps_tex = 0;
+int g_pad_xbox_w = 1, g_pad_xbox_h = 1, g_pad_ps_w = 1, g_pad_ps_h = 1;
+
+GLuint load_ui_png(const char* path, int& out_w, int& out_h) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return 0;
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!png || !info || setjmp(png_jmpbuf(png))) {
+        if (png) png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(f);
+        return 0;
+    }
+    png_init_io(png, f);
+    png_read_info(png, info);
+    const int w = int(png_get_image_width(png, info));
+    const int h = int(png_get_image_height(png, info));
+    const png_byte ct = png_get_color_type(png, info);
+    const png_byte bd = png_get_bit_depth(png, info);
+    if (bd == 16) png_set_strip_16(png);
+    if (ct == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (ct == PNG_COLOR_TYPE_GRAY && bd < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (ct == PNG_COLOR_TYPE_RGB || ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_PALETTE)
+        png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+    if (ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+    png_read_update_info(png, info);
+    std::vector<uint8_t> rgba(size_t(w) * h * 4u);
+    std::vector<png_bytep> rows{size_t(h)};
+    for (int y = 0; y < h; ++y) rows[y] = rgba.data() + size_t(y) * w * 4u;
+    png_read_image(png, rows.data());
+    png_destroy_read_struct(&png, &info, nullptr);
+    std::fclose(f);
+
+    GLuint tex = 0;
+    gl.GenTextures(1, &tex);
+    gl.BindTexture(GL_TEXTURE_2D, tex);
+    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    out_w = w;
+    out_h = h;
+    return tex;
+}
 
 void load_game_images() {
     if (g_img_tried) return;
@@ -460,8 +510,24 @@ bool init_gl() {
     attr(6, 2, offsetof(UiVertex, u));
     attr(7, 1, offsetof(UiVertex, kind));
     load_game_images();
+    g_pad_xbox_tex = load_ui_png("textures/ui_pad_xbox.png", g_pad_xbox_w, g_pad_xbox_h);
+    g_pad_ps_tex = load_ui_png("textures/ui_pad_ps.png", g_pad_ps_w, g_pad_ps_h);
+    if (!g_pad_xbox_tex) std::cerr << "[Menu] failed to load textures/ui_pad_xbox.png\n";
+    if (!g_pad_ps_tex) std::cerr << "[Menu] failed to load textures/ui_pad_ps.png\n";
     g_gl_ready = true;
     return true;
+}
+
+void flush(int dw, int dh);
+
+void draw_custom_tex(int dw, int dh, GLuint tex, float x, float y, float w, float h, float a) {
+    if (!tex) return;
+    flush(dw, dh);
+    image(x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, fade(kWhite, a));
+    const GLuint keep = g_img_tex;
+    g_img_tex = tex;
+    flush(dw, dh);
+    g_img_tex = keep;
 }
 
 void flush(int dw, int dh) {
@@ -512,13 +578,32 @@ void use_font(Font& f) {
 std::atomic<bool> g_open{false};
 std::atomic<bool> g_hold_block{false};  // menu closed but a button it used is still held
 // Entry under the game's Options menu: the Options screen reports its cursor every frame it updates
-constexpr int kRumbleRow = 6;  // last row of the PAL Options menu
+constexpr int kControllerRow = 5;  // "Paramètres manette" row of the PAL Options menu
+constexpr int kRumbleRow = 6;      // last row of the PAL Options menu
 std::atomic<int> g_opt_cursor{-1};
 std::atomic<int> g_opt_state{0};
 std::atomic<bool> g_opt_animating{false};
 std::atomic<int64_t> g_opt_seen_ms{-100000};
-std::atomic<bool> g_entry_focus{false};  // the injected row has the cursor (the game sees no input)
-std::atomic<bool> g_in_options{false};   // menu opened from the injected row: sub-window beside the game's list
+std::atomic<bool> g_entry_focus{false};    // the injected row has the cursor (the game sees no input)
+std::atomic<bool> g_in_options{false};     // menu opened from the injected row: sub-window beside the game's list
+std::atomic<bool> g_pad_menu_open{false};  // native Xbox / PlayStation selector over "Paramètres manette"
+int g_pad_row = 0;                         // 0 = Xbox, 1 = PlayStation
+
+int active_pad_index() {
+    const int ci = gfx::get().controller_icons;
+    if (ci == 1) return 0;
+    if (ci == 2) return 1;
+    return gxgl::pad_type() == gxgl::PadType::PlayStation ? 1 : 0;
+}
+
+void apply_pad_choice(int row) {
+    for (const auto& o : gfx::options()) {
+        if (std::strcmp(o.key, "controller_icons") == 0) {
+            gfx::set(o, row == 0 ? 1 : 2);
+            break;
+        }
+    }
+}
 
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(clk::now().time_since_epoch()).count();
@@ -529,10 +614,18 @@ bool entry_shown() { return options_screen_shown() && !g_opt_animating.load(); }
 int g_tab = 0;
 int g_row = 0;  // -1: category strip, 0..n-1 options, n: Default Settings
 int g_scroll = 0;
+int g_rebind_row = -1;  // >= 0 while waiting for key or pad button in Controls tab
 bool g_preview = false;  // F1 menu: only the selected row over the game, to judge a setting live
 clk::time_point g_reset_armed{};
 clk::time_point g_start = clk::now();
 clk::time_point g_flash{};  // last value change (brief highlight)
+
+struct HitRect {
+    enum Kind { kTab, kRow, kEntry, kPadRow } kind;
+    float x, y, w, h;
+    int idx;
+};
+std::vector<HitRect> g_hits;
 
 std::vector<const gfx::OptionDesc*> tab_options(int tab) {
     std::vector<const gfx::OptionDesc*> v;
@@ -541,18 +634,23 @@ std::vector<const gfx::OptionDesc*> tab_options(int tab) {
     return v;
 }
 
+int tab_row_count(int tab) {
+    return (tab == gfx::kTabControls) ? int(input::kActCount) : int(tab_options(tab).size());
+}
+
 void set_open(bool open, bool in_options = false) {
     if (open) g_in_options = in_options;
     if (g_open.exchange(open) == open) return;
     g_hold_block = true;  // whatever opened / closed the menu must be released before the game sees input
     g_reset_armed = {};
+    g_rebind_row = -1;
     g_preview = false;
     if (open) g_row = 0;
     std::cout << "[Menu] Graphics Settings " << (open ? "opened" : "closed") << "\n";
 }
 
 void move_row(int d) {
-    const int n = int(tab_options(g_tab).size());  // + Default Settings row
+    const int n = tab_row_count(g_tab);  // + Default/Reset row
     g_row = std::clamp(g_row + d, -1, n);
     g_reset_armed = {};
 }
@@ -560,6 +658,7 @@ void move_row(int d) {
 void change_tab(int d) {
     g_tab = (g_tab + d + gfx::kTabCount) % gfx::kTabCount;
     g_scroll = 0;
+    g_rebind_row = -1;
     if (g_row >= 0) g_row = 0;
     g_reset_armed = {};
 }
@@ -567,10 +666,11 @@ void change_tab(int d) {
 void reset_pressed() {
     const clk::time_point now = clk::now();
     if (now - g_reset_armed < std::chrono::seconds(3)) {
-        gfx::reset_defaults();
+        if (g_tab == gfx::kTabControls) input::reset_defaults();
+        else gfx::reset_defaults();
         g_reset_armed = {};
         g_flash = now;
-        std::cout << "[Menu] graphics settings reset to defaults\n";
+        std::cout << "[Menu] settings reset to defaults\n";
     } else {
         g_reset_armed = now;
     }
@@ -579,6 +679,14 @@ void reset_pressed() {
 void change_value(int d, bool wrap) {
     if (g_row < 0) {
         change_tab(d);
+        return;
+    }
+    if (g_tab == gfx::kTabControls) {
+        if (g_row >= int(input::kActCount)) {
+            if (wrap) reset_pressed();
+        } else if (wrap) {
+            g_rebind_row = g_row;
+        }
         return;
     }
     const auto opts = tab_options(g_tab);
@@ -627,15 +735,26 @@ bool captures_input() {
     // Pad D-pad / left stick, keyboard arrows / S (stick) and K (D-pad). Only from the row list (state 0).
     const bool down = gxgl::pad_button(12) || gxgl::pad_axis(1) > 0.5f || gxgl::key_held(kDown) ||
                       gxgl::key_held(kS) || gxgl::key_held(kK);
+    const bool accept = gxgl::pad_button(0) || gxgl::key_held(kEnter) || gxgl::key_held(kKpEnter) ||
+                        gxgl::key_held(kSpace) || gxgl::key_held(kX);
     static bool prev_down = true;
+    static bool prev_accept = true;
     if (!options_screen_shown()) {
         g_entry_focus = false;
-    } else if (!g_open.load() && !g_entry_focus.load() && entry_shown() && g_opt_state.load() == 0 &&
-               g_opt_cursor.load() == kRumbleRow && down && !prev_down) {
-        g_entry_focus = true;
+        g_pad_menu_open = false;
+    } else if (!g_open.load() && !g_entry_focus.load() && !g_pad_menu_open.load() && entry_shown() &&
+               g_opt_state.load() == 0) {
+        if (g_opt_cursor.load() == kRumbleRow && down && !prev_down) {
+            g_entry_focus = true;
+        } else if (g_opt_cursor.load() == kControllerRow && accept && !prev_accept) {
+            g_pad_menu_open = true;
+            g_pad_row = active_pad_index();
+            g_hold_block = true;
+        }
     }
     prev_down = down;
-    return g_open.load() || g_hold_block.load() || g_entry_focus.load();
+    prev_accept = accept;
+    return g_open.load() || g_hold_block.load() || g_entry_focus.load() || g_pad_menu_open.load();
 }
 
 namespace {
@@ -645,6 +764,65 @@ void leave_entry() {
 }
 }  // namespace
 
+bool is_rebinding() { return g_open.load() && g_tab == gfx::kTabControls && g_rebind_row >= 0; }
+
+void on_rebind_key(int sc) {
+    if (!is_rebinding()) return;
+    if (sc != kEsc) {
+        input::set_key(g_rebind_row, sc);
+        g_flash = clk::now();
+    }
+    g_rebind_row = -1;
+}
+
+void on_mouse_wheel(int dy) {
+    if (!g_open.load() || dy == 0) return;
+    move_row(dy > 0 ? -1 : 1);
+}
+
+void on_mouse_click(int x, int y, int button) {
+    if (button != 1 && button != 3) return;
+    if (g_open.load() && button == 3) {
+        if (g_rebind_row >= 0) g_rebind_row = -1;
+        else close_menu();
+        return;
+    }
+    const float fx = float(x), fy = float(y);
+    for (const HitRect& r : g_hits) {
+        if (fx < r.x || fx > r.x + r.w || fy < r.y || fy > r.y + r.h) continue;
+        if (r.kind == HitRect::kTab) {
+            g_tab = r.idx;
+            g_scroll = 0;
+            g_row = -1;
+            g_rebind_row = -1;
+            return;
+        }
+        if (r.kind == HitRect::kRow) {
+            g_row = r.idx;
+            g_rebind_row = -1;
+            if (g_tab == gfx::kTabControls) {
+                change_value(1, true);
+            } else {
+                const bool right_half = fx > r.x + r.w * 0.5f;
+                change_value(button == 3 ? -1 : (right_half ? 1 : -1), true);
+            }
+            return;
+        }
+        if (r.kind == HitRect::kEntry) {
+            g_entry_focus = true;
+            set_open(true, true);
+            return;
+        }
+        if (r.kind == HitRect::kPadRow) {
+            g_pad_menu_open = true;
+            g_pad_row = r.idx;
+            apply_pad_choice(r.idx);
+            g_flash = clk::now();
+            return;
+        }
+    }
+}
+
 void on_key(int sc, bool repeat) {
     if (sc == kF1 && !repeat) {
         if (g_open.load()) close_menu();
@@ -652,6 +830,18 @@ void on_key(int sc, bool repeat) {
         return;
     }
     if (!g_open.load()) {
+        if (g_pad_menu_open.load() && !repeat) {
+            if (sc == kUp || sc == kW || sc == kI || sc == kDown || sc == kS || sc == kK) {
+                g_pad_row = 1 - g_pad_row;
+            } else if (sc == kEnter || sc == kKpEnter || sc == kSpace || sc == kX) {
+                apply_pad_choice(g_pad_row);
+                g_flash = clk::now();
+            } else if (sc == kEsc || sc == kBackspace || sc == kC) {
+                g_pad_menu_open = false;
+                g_hold_block = true;
+            }
+            return;
+        }
         if (g_entry_focus.load() && !repeat) {
             if (sc == kEnter || sc == kKpEnter || sc == kSpace || sc == kX) set_open(true, true);
             else if (sc == kUp || sc == kW || sc == kI || sc == kEsc || sc == kBackspace || sc == kC) leave_entry();
@@ -689,15 +879,51 @@ void update() {
     // The Options screen went away under the sub-window (or the row): nothing to return to
     if (g_open.load() && g_in_options.load() && !options_screen_shown()) close_menu();
 
-    static bool prev_up = true;
+    static bool prev_up = true, prev_down_pad = true;
     const bool up = now_b[11] || ly < -0.5f;
+    const bool down_pad = now_b[12] || ly > 0.5f;
     if (now_b[7] && now_b[8] && (pressed(7) || pressed(8))) {
+        g_pad_menu_open = false;
         if (g_open.load()) close_menu();
         else set_open(true, g_entry_focus.load());
+    } else if (!g_open.load() && g_pad_menu_open.load()) {
+        if ((up && !prev_up) || (down_pad && !prev_down_pad)) g_pad_row = 1 - g_pad_row;
+        if (pressed(0)) {
+            apply_pad_choice(g_pad_row);
+            g_flash = clk::now();
+        } else if (pressed(1) || pressed(6)) {
+            g_pad_menu_open = false;
+            g_hold_block = true;
+        }
     } else if (!g_open.load() && g_entry_focus.load()) {  // injected Options row
         if (pressed(0)) set_open(true, true);
         else if (pressed(1) || (up && !prev_up)) leave_entry();
     } else if (g_open.load()) {
+        if (g_rebind_row >= 0) {
+            for (int i = 0; i < 15; ++i) {
+                if (pressed(i)) {
+                    input::set_pad(g_rebind_row, i);
+                    g_rebind_row = -1;
+                    g_flash = clk::now();
+                    std::memcpy(prev_b, now_b, sizeof(prev_b));
+                    return;
+                }
+            }
+            if (gxgl::pad_axis(4) > 0.6f) {
+                input::set_pad(g_rebind_row, -1);
+                g_rebind_row = -1;
+                g_flash = clk::now();
+                std::memcpy(prev_b, now_b, sizeof(prev_b));
+                return;
+            }
+            if (gxgl::pad_axis(5) > 0.6f) {
+                input::set_pad(g_rebind_row, -2);
+                g_rebind_row = -1;
+                g_flash = clk::now();
+                std::memcpy(prev_b, now_b, sizeof(prev_b));
+                return;
+            }
+        }
         if (pressed(1) || pressed(6)) close_menu();
         if (pressed(0)) change_value(1, true);
         if (pressed(9)) change_tab(-1);
@@ -730,6 +956,7 @@ void update() {
     }
     std::memcpy(prev_b, now_b, sizeof(prev_b));
     prev_up = up;
+    prev_down_pad = down_pad;
 
     // Keyboard keys the game also reads (stick, A, B, +, -) count as held too
     for (int sc : {kUp, kDown, kLeft, kRight, kEnter, kSpace, kBackspace, kX, kC, kW, kS, kK, kI})
@@ -744,6 +971,7 @@ namespace {
 // measured on the PAL Options screen (958 px high captures).
 
 float g_vx = 0, g_vy = 0;  // top-left of the game image
+float g_aspect = 4.0f / 3.0f;
 float X(float u) { return g_vx + u * g_H; }
 float Y(float u) { return g_vy + u * g_H; }
 float S(float u) { return u * g_H; }
@@ -837,8 +1065,9 @@ struct Window {
 
 void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
     const gfx::GfxConfig cfg = gfx::get();
+    const bool is_ctrl = (g_tab == gfx::kTabControls);
     const auto opts = tab_options(g_tab);
-    const int n = int(opts.size());
+    const int n = is_ctrl ? int(input::kActCount) : int(opts.size());
     g_row = std::clamp(g_row, -1, n);
 
     // Frame and body
@@ -868,6 +1097,7 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
             const float x = X(left) + float(t) * (tw + gap);
             const bool sel = t == g_tab;
             button(x, y, tw, h, sel, focus && g_row == -1 && sel, a);
+            if (focus) g_hits.push_back({HitRect::kTab, x, y, tw, h, t});
             const std::string name = tr(gfx::tab_name(t));
             const float size = S(0.024f), st = fit_stretch(name, size, tw - S(0.04f));
             label(x + (tw - text_width(name, size, st)) * 0.5f, y + h * 0.5f + size * 0.36f, name, size, sel, a, st);
@@ -886,11 +1116,32 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
         const float y = Y(row_y0 + float(i - g_scroll) * pitch), h = S(rh);
         const bool sel = focus && i == g_row;
         button(rx, y, rw, h, sel, sel, a);
+        if (focus) g_hits.push_back({HitRect::kRow, rx, y, rw, h, i});
         const float size = S(0.027f), base = y + h * 0.5f + size * 0.36f;
         if (i == n) {
-            const std::string s = tr("Default Settings");
+            const std::string s = tr(is_ctrl ? "Reset Controls" : "Default Settings");
             const float st = fit_stretch(s, size, rw - S(0.06f));
             label(rx + (rw - text_width(s, size, st)) * 0.5f, base, s, size, sel, a, st);
+            continue;
+        }
+        if (is_ctrl) {
+            const std::string name = input::action_label(i);
+            std::string v;
+            if (g_rebind_row == i) {
+                v = tr("Press any key or button...");
+            } else {
+                const gxgl::PadType pt = (cfg.controller_icons == 2 || (cfg.controller_icons == 0 && gxgl::pad_type() == gxgl::PadType::PlayStation))
+                                             ? gxgl::PadType::PlayStation : gxgl::PadType::Xbox;
+                v = std::string(input::scancode_name(input::key_code(i))) + "  /  " +
+                    input::pad_btn_name(input::pad_code(i), pt);
+            }
+            const float vst = fit_stretch(v, size, rw * 0.48f);
+            const float vw = text_width(v, size, vst);
+            const float vx = rx + rw - S(0.035f) - vw;
+            const float st = fit_stretch(name, size, vx - rx - S(0.06f));
+            label(rx + S(0.03f), base, name, size, sel, a, st);
+            if (g_rebind_row == i) text(vx, base, v, size, fade(kWarn, a), vst);
+            else label(vx, base, v, size, sel, a, vst);
             continue;
         }
         const gfx::OptionDesc& o = *opts[size_t(i)];
@@ -935,6 +1186,8 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
             const bool armed = now - g_reset_armed < std::chrono::seconds(3);
             d = armed ? tr("Press again to confirm.") : tr("Restores every graphics setting to its default.");
             if (armed) dc = kWarn;
+        } else if (is_ctrl) {
+            d = (g_rebind_row == g_row) ? tr("Press any key or button...") : std::string(input::action_label(g_row)) + " : A / Enter";
         } else {
             const gfx::OptionDesc& o = *opts[size_t(g_row)];
             d = tr(o.help);
@@ -950,19 +1203,86 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
     }
 }
 
+void draw_controller_subwindow(int dw, int dh, bool focus, float a) {
+    const float x0 = (g_aspect >= 1.55f) ? 0.805f : 0.618f;
+    const float x1 = (g_aspect >= 1.55f) ? (g_aspect + 0.04f) : 1.36f;
+    const float right_u = (g_aspect >= 1.55f) ? (g_aspect - 0.05f) : 1.219f;
+    const float y0 = 0.2745f, y1 = 0.741f;
+    const float fx = X(x0), fy = Y(y0), fw = S(x1 - x0), fh = S(y1 - y0);
+    const float lw = std::max(1.5f, S(0.0028f));
+
+    // Opaque frame covering the legacy Wii/Classic/GameCube sub-panel
+    box(fx - S(0.004f), fy - S(0.004f), fw + S(0.008f), fh + S(0.008f), S(0.016f), {0, 0, 0, 0}, S(0.005f),
+        fade(kFrame, 0.18f * a));
+    box_v(fx, fy, fw, fh, S(0.012f), fade(kWinTop, 0.99f * a), fade(kWinBottom, 0.99f * a), lw, fade(kFrame, a));
+
+    const float left = x0 + 0.048f;
+    box(X(left), Y(y0 + 0.0595f), S(0.0125f), S(0.0334f), 0.0f, fade(kTitleBlock, a));
+    use_font(g_sans);
+    const std::string title = tr("Controller Settings");
+    text(X(x0 + 0.0877f), Y(y0 + 0.0915f), title, S(0.036f), fade(kTitle, a),
+         fit_stretch(title, S(0.036f), S(right_u - x0 - 0.10f), 1.04f));
+    const float ul_x = X(x0 + 0.042f), ul_w = (fx + fw) - ul_x;
+    box(ul_x, Y(y0 + 0.095f), ul_w, S(0.0021f), 0.0f, fade(kUnderline, a));
+    box(ul_x, Y(y0 + 0.0971f), ul_w, S(0.0021f), 0.0f, fade(kUnderline2, a));
+
+    const int active_idx = active_pad_index();
+    const float rx = X(left), rw = S(right_u - left);
+    const float row_y0 = y0 + 0.135f, pitch = 0.132f, rh = 0.112f;
+    const char* const labels[2] = {"Xbox Controller", "PlayStation Controller"};
+    const GLuint texs[2] = {g_pad_xbox_tex, g_pad_ps_tex};
+    const int tws[2] = {g_pad_xbox_w, g_pad_ps_w};
+    const int ths[2] = {g_pad_xbox_h, g_pad_ps_h};
+
+    use_font(g_tech);
+    for (int i = 0; i < 2; ++i) {
+        const float y = Y(row_y0 + float(i) * pitch), h = S(rh);
+        const bool is_active = (i == active_idx);
+        const bool is_sel = focus ? (i == g_pad_row) : is_active;
+        button(rx, y, rw, h, is_active, focus && is_sel, a);
+        g_hits.push_back({HitRect::kPadRow, rx, y, rw, h, i});
+        const float size = S(0.030f), base = y + h * 0.5f + size * 0.36f;
+        const float icon_box_w = S(0.135f), icon_box_h = h - S(0.018f);
+        const float icon_box_x = rx + rw - S(0.025f) - icon_box_w;
+        const float icon_box_y = y + S(0.009f);
+        const std::string name = tr(labels[i]);
+        const float st = fit_stretch(name, size, icon_box_x - rx - S(0.055f));
+        label(rx + S(0.035f), base, name, size, is_sel || is_active, a, st);
+
+        // Subtle dark plate behind the controller icon
+        box_v(icon_box_x, icon_box_y, icon_box_w, icon_box_h, S(0.008f),
+              fade(hex(0x091A22), 0.85f * a), fade(hex(0x102E3B), 0.85f * a),
+              std::max(1.0f, S(0.0018f)), fade(kButtonBorder, 0.7f * a));
+
+        if (texs[i]) {
+            const float pad = S(0.006f);
+            const float avail_w = icon_box_w - 2.0f * pad, avail_h = icon_box_h - 2.0f * pad;
+            const float aspect = float(std::max(1, tws[i])) / float(std::max(1, ths[i]));
+            float iw = avail_w, ih = iw / aspect;
+            if (ih > avail_h) {
+                ih = avail_h;
+                iw = ih * aspect;
+            }
+            const float ix = icon_box_x + (icon_box_w - iw) * 0.5f;
+            const float iy = icon_box_y + (icon_box_h - ih) * 0.5f;
+            draw_custom_tex(dw, dh, texs[i], ix, iy, iw, ih, a);
+        }
+    }
+}
+
 // The game's help bar (Options screen, bottom): D-pad Select, A Accept, B Back, from its own textures
 void help_bar(float a) {
     const Lang lang = language();
     static const int cell[kLangCount][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}};  // col, row
     const int c = cell[lang][0], r = cell[lang][1];
-    const float k = S(0.00205f), cy = Y(0.904f);
+    const float k = S(0.00205f), cy = Y(0.904f), hx = (g_aspect - 4.0f / 3.0f) * 0.5f;
     if (g_img_ok) {
-        game_sprite(X(0.308f), cy - 13.0f * k, 256 + 41, 102, 24, 26, k, fade(kWhite, a));          // D-pad
-        game_sprite(X(0.352f), cy - 16.0f * k, 256 + c * 64, r * 32, 64, 32, k, fade(kWhite, a));  // Select
-        game_sprite(X(0.585f), cy - 12.0f * k, 49, 96, 20, 24, k, fade(kWhite, a));                // A
-        game_sprite(X(0.629f), cy - 16.0f * k, c * 64, r * 32, 64, 32, k, fade(kWhite, a));         // Accept
-        game_sprite(X(0.889f), cy - 12.0f * k, 75, 96, 20, 24, k, fade(kWhite, a));                // B
-        game_sprite(X(0.931f), cy - 16.0f * k, 128 + c * 64, r * 32, 64, 32, k, fade(kWhite, a));   // Back
+        game_sprite(X(0.308f + hx), cy - 13.0f * k, 256 + 41, 102, 24, 26, k, fade(kWhite, a));          // D-pad
+        game_sprite(X(0.352f + hx), cy - 16.0f * k, 256 + c * 64, r * 32, 64, 32, k, fade(kWhite, a));  // Select
+        game_sprite(X(0.585f + hx), cy - 12.0f * k, 49, 96, 20, 24, k, fade(kWhite, a));                // A
+        game_sprite(X(0.629f + hx), cy - 16.0f * k, c * 64, r * 32, 64, 32, k, fade(kWhite, a));         // Accept
+        game_sprite(X(0.889f + hx), cy - 12.0f * k, 75, 96, 20, 24, k, fade(kWhite, a));                // B
+        game_sprite(X(0.931f + hx), cy - 16.0f * k, 128 + c * 64, r * 32, 64, 32, k, fade(kWhite, a));   // Back
         return;
     }
     use_font(g_sans);
@@ -972,9 +1292,9 @@ void help_bar(float a) {
         text(X(x) + (S(0.038f) - text_width(key, size * 0.7f)) * 0.5f, cy + size * 0.25f, key, size * 0.7f, fade(kWhite, a));
         text(X(x + 0.05f), cy + size * 0.36f, tr(word), size, fade(kWhite, a));
     };
-    item(0.308f, "+", "Select");
-    item(0.585f, "A", "Accept");
-    item(0.889f, "B", "Back");
+    item(0.308f + hx, "+", "Select");
+    item(0.585f + hx, "A", "Accept");
+    item(0.889f + hx, "B", "Back");
 }
 
 }  // namespace
@@ -985,7 +1305,11 @@ void draw(int dw, int dh) {
     const bool hint = !open && now - g_start < std::chrono::seconds(8);
     const bool entry = entry_shown();
     const bool attached = (open && g_in_options.load()) || (!open && g_entry_focus.load());
-    if ((!open && !hint && !entry) || dw <= 0 || dh <= 0 || !init_gl()) return;
+    const gfx::GfxConfig cfg_osd = gfx::get();
+    const bool show_osd = (cfg_osd.show_fps != 0) && !freecam::active();
+    const bool photo = freecam::active();
+    if ((!open && !hint && !entry && !show_osd && !photo) || dw <= 0 || dh <= 0 || !init_gl()) return;
+    g_hits.clear();
 
     // The game's active image inside the window (4:3, 16:9, or Fill Window)
     const int ar = gfx::get().aspect_ratio;
@@ -1003,6 +1327,7 @@ void draw(int dw, int dh) {
     g_vx = (float(dw) - vw) * 0.5f;
     g_vy = (float(dh) - vh) * 0.5f;
     g_H = vh;
+    g_aspect = vw / std::max(1.0f, vh);
     g_scissor[0] = int(g_vx);
     g_scissor[1] = int(float(dh) - (g_vy + vh));
     g_scissor[2] = int(vw);
@@ -1030,6 +1355,7 @@ void draw(int dw, int dh) {
         const float y = Y(top_f), h = S(0.0799f);
         const float right = X(right_f + t * 0.063f);
         const float x = X(-0.05f);  // runs off the left edge of the image
+        g_hits.push_back({HitRect::kEntry, 0.0f, y, right, h, 0});
         const float r = S(0.011f), bw = std::max(1.5f, S(0.0026f));
         const Rgba border = lerp(hex(0x009EA0), hex(0x8DCFD8), t);
         // bottom half, then the top half over it
@@ -1064,7 +1390,18 @@ void draw(int dw, int dh) {
     static float win_a = 0.0f;
     win_a = attached && entry ? std::clamp(win_a + dt / 0.12f, 0.0f, 1.0f) : 0.0f;
     if (attached) {
-        if (entry) draw_window({0.618f, 0.2745f, 1.36f, 0.741f, 1.219f, 4, true}, open, win_a, now);
+        if (entry) {
+            const Window aw = (g_aspect >= 1.55f)
+                                  ? Window{0.805f, 0.2745f, g_aspect + 0.04f, 0.741f, g_aspect - 0.05f, 4, true}
+                                  : Window{0.618f, 0.2745f, 1.36f, 0.741f, 1.219f, 4, true};
+            draw_window(aw, open, win_a, now);
+        }
+        flush(dw, dh);
+        g_scissor[2] = 0;
+        return;
+    }
+    if (entry && !g_entry_focus.load() && !open && g_opt_cursor.load() == kControllerRow) {
+        draw_controller_subwindow(dw, dh, g_pad_menu_open.load(), 1.0f);
         flush(dw, dh);
         g_scissor[2] = 0;
         return;
@@ -1083,15 +1420,37 @@ void draw(int dw, int dh) {
         return;
     }
     if (!open) {
+        if (show_osd) {
+            use_font(g_sans);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.1f FPS  |  %.1f ms", double(gxgl::current_fps()),
+                          double(gxgl::current_frametime_ms()));
+            const float size = S(0.022f), pw = text_width(buf, size) + S(0.03f), ph = S(0.038f);
+            const float px = (cfg_osd.show_fps == 1) ? S(0.02f) : (float(dw) - pw - S(0.02f));
+            const float py = S(0.02f);
+            box(px, py, pw, ph, S(0.008f), {0.0f, 0.05f, 0.09f, 0.72f}, 1.0f, fade(kFrame, 0.7f));
+            text(px + S(0.015f), py + ph * 0.5f + size * 0.35f, buf, size, kTitle);
+        }
+        if (photo) {
+            use_font(g_sans);
+            const std::string pmsg = std::string(tr("Photo Mode (F2)")) +
+                                     (freecam::frozen() ? "  [PAUSE]  " : "  ") +
+                                     "|  F3: Pause  |  F12: Capture  |  WASD + Stick";
+            const float size = S(0.021f), pw = text_width(pmsg, size) + S(0.035f), ph = S(0.038f);
+            const float px = S(0.02f), py = float(dh) - ph - S(0.02f);
+            box(px, py, pw, ph, S(0.008f), {0.0f, 0.05f, 0.09f, 0.78f}, 1.0f, fade(kFrame, 0.85f));
+            text(px + S(0.0175f), py + ph * 0.5f + size * 0.35f, pmsg, size, kTitle);
+        }
         flush(dw, dh);
         return;
     }
 
     // Opened over the game (F1 / L3+R3): the game dimmed, a full window in the middle, the game's help bar
+    const float cx = g_aspect * 0.5f;
     if (g_preview) {  // the game stays visible: the selected row only
         const auto opts = tab_options(g_tab);
         if (g_row >= 0 && g_row < int(opts.size())) {
-            const Window w{0.20f, 0.62f, 1.1333f, 0.76f, 1.0853f, 1, false};
+            const Window w{cx - 0.4667f, 0.62f, cx + 0.4667f, 0.76f, cx + 0.4187f, 1, false};
             const int keep = g_scroll;
             g_scroll = g_row;
             box_v(X(w.x0), Y(w.y0), S(w.x1 - w.x0), S(w.y1 - w.y0), S(0.012f), fade(kWinTop, 0.9f),
@@ -1117,7 +1476,7 @@ void draw(int dw, int dh) {
     }
     box(0, 0, float(dw), float(dh), 0.0f, {0.0f, 0.02f, 0.04f, 0.72f});
     box_v(0, Y(0.85f), float(dw), float(dh) - Y(0.85f), 0.0f, {0, 0, 0, 0}, {0, 0, 0, 0.85f});
-    const Window w{0.2667f, 0.15f, 1.0667f, 0.15f + 0.170f + 5.0f * 0.057f + 0.048f + 0.11f, 1.0187f, 6, false};
+    const Window w{cx - 0.42f, 0.15f, cx + 0.42f, 0.15f + 0.170f + 5.0f * 0.057f + 0.048f + 0.11f, cx + 0.372f, 6, false};
     draw_window(w, true, 1.0f, now);
     help_bar(1.0f);
     flush(dw, dh);

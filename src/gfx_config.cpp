@@ -27,6 +27,12 @@ const char* const kMsaa[] = {"Off", "2x", "4x", "8x"};
 const char* const kAspect[] = {"4:3", "16:9", "Fill Window"};
 const char* const kDisplayMode[] = {"Windowed", "Fullscreen"};
 const char* const kSkipCutscenes[] = {"Default", "Always Allow", "Auto Skip"};
+const char* const kControllerIcons[] = {"Auto", "Xbox", "PlayStation"};
+const char* const kUiUpscale[] = {"Off", "Super-xBR 2x", "Super-xBR 4x"};
+const char* const kShowFps[] = {"Off", "Top-Left", "Top-Right"};
+const char* const kUpscaler[] = {"Off", "AMD FSR 1.0"};
+const char* const kAaMode[] = {"Off", "FXAA", "SMAA", "TAA", "TAA + SMAA"};
+const char* const kFrameGen[] = {"Off", "On (2x -> 120 FPS)"};
 
 const std::vector<OptionDesc> kOptions = {
     {"fog", "Fog", "Distance fog drawn by the game.", kTabGx, &GfxConfig::fog, 0, 1, 1, kOnOff, nullptr},
@@ -46,16 +52,38 @@ const std::vector<OptionDesc> kOptions = {
      &GfxConfig::aspect_ratio, 0, 2, 1, kAspect, nullptr},
     {"fullscreen", "Display Mode", "Borderless fullscreen mode (shortcut: F11 or Alt+Enter).", kTabHd,
      &GfxConfig::fullscreen, 0, 1, 1, kDisplayMode, nullptr},
+    {"vsync", "V-Sync", "Synchronize frame presentation with your monitor refresh rate.", kTabHd,
+     &GfxConfig::vsync, 0, 1, 1, kOnOff, nullptr},
+    {"show_fps", "FPS Counter (OSD)", "Shows an on-screen FPS and frametime counter.", kTabHd,
+     &GfxConfig::show_fps, 0, 2, 1, kShowFps, nullptr},
     {"msaa", "MSAA", "Multisample anti-aliasing of the rendered geometry.", kTabHd, &GfxConfig::msaa, 0, 3, 1, kMsaa,
      nullptr},
     {"anisotropy", "Anisotropic Filtering", "Sharper textures at grazing angles.", kTabHd, &GfxConfig::anisotropy, 0, 4,
      1, kAniso, nullptr},
     {"fxaa", "FXAA", "Fast anti-aliasing applied to the final image.", kTabHd, &GfxConfig::fxaa, 0, 1, 1, kOnOff,
      nullptr},
+    {"upscaler", "Spatial Upscaler", "Edge-adaptive spatial upscaling from EFB to window resolution.", kTabHd,
+     &GfxConfig::upscaler, 0, 1, 1, kUpscaler, nullptr},
+    {"aa_mode", "Anti-Aliasing", "Post-process anti-aliasing (FXAA, SMAA, TAA temporal, or TAA + SMAA).", kTabHd,
+     &GfxConfig::aa_mode, 0, 4, 1, kAaMode, nullptr},
+    {"frame_gen", "Frame Generation", "GPU Optical Flow frame interpolation (60 FPS -> 120 FPS output).", kTabHd,
+     &GfxConfig::frame_gen, 0, 1, 1, kFrameGen, nullptr},
+    {"low_latency", "Low Latency Mode", "Strict GPU fence frame pacing to minimize input lag.", kTabHd,
+     &GfxConfig::low_latency, 0, 1, 1, kOnOff, nullptr},
+    {"drs", "Dynamic Resolution", "Automatically adjusts internal resolution to maintain 60 FPS.", kTabHd,
+     &GfxConfig::drs, 0, 1, 1, kOnOff, nullptr},
+    {"ui_upscale", "UI Texture Upscaling", "Edge-directed Super-xBR 2x/4x upscaling for crisp 2D UI and fonts.",
+     kTabHd, &GfxConfig::ui_upscale, 0, 2, 1, kUiUpscale, nullptr},
     {"hd_textures", "HD Texture Pack", "Replaces game textures by textures/<hash>.png when present.", kTabHd,
      &GfxConfig::hd_textures, 0, 1, 1, kOnOff, nullptr},
     {"dump_textures", "Dump Textures", "Writes every new game texture to textures/dump/ (to make packs).",
      kTabHd, &GfxConfig::dump_textures, 0, 1, 1, kOnOff, nullptr},
+    {"sharpness", "Sharpness (CAS)", "Contrast-adaptive sharpening (AMD FidelityFX CAS) for crisp UI and textures.",
+     kTabPost, &GfxConfig::sharpness, 0, 100, 10, nullptr, "%d%%"},
+    {"hdr_pipeline", "HDR Pipeline", "16-bit floating-point post-processing buffer for rich highlights.", kTabPost,
+     &GfxConfig::hdr_pipeline, 0, 1, 1, kOnOff, nullptr},
+    {"auto_exposure", "Auto-Exposure", "Adapts brightness dynamically to dark and bright scenes.", kTabPost,
+     &GfxConfig::auto_exposure, 0, 1, 1, kOnOff, nullptr},
     {"bloom", "Bloom", "Glow around bright areas.", kTabPost, &GfxConfig::bloom, 0, 1, 1, kOnOff, nullptr},
     {"bloom_strength", "Bloom Strength", "Intensity of the glow.", kTabPost, &GfxConfig::bloom_strength, 0, 200, 10,
      nullptr, "%d%%"},
@@ -65,6 +93,24 @@ const std::vector<OptionDesc> kOptions = {
      &GfxConfig::ssao, 0, 1, 1, kOnOff, nullptr},
     {"ssao_strength", "Ambient Occlusion Strength", "Darkness of the ambient occlusion.", kTabPost,
      &GfxConfig::ssao_strength, 0, 200, 10, nullptr, "%d%%"},
+    {"motion_blur", "Motion Blur", "Directional velocity blur driven by GPU optical flow.", kTabPost,
+     &GfxConfig::motion_blur, 0, 1, 1, kOnOff, nullptr},
+    {"motion_blur_strength", "Motion Blur Strength", "Intensity of the motion blur.", kTabPost,
+     &GfxConfig::motion_blur_strength, 0, 100, 10, nullptr, "%d%%"},
+    {"dof", "Depth of Field", "Bokeh background blur for cutscenes and Photo Mode.", kTabPost,
+     &GfxConfig::dof, 0, 1, 1, kOnOff, nullptr},
+    {"dof_focus", "DoF Focus Distance", "Focus distance for Depth of Field.", kTabPost,
+     &GfxConfig::dof_focus, 1, 100, 5, nullptr, "%d"},
+    {"dof_strength", "DoF Strength", "Blur strength outside the focus plane.", kTabPost,
+     &GfxConfig::dof_strength, 0, 100, 10, nullptr, "%d%%"},
+    {"god_rays", "God Rays", "Volumetric sun light shafts in outdoor stages.", kTabPost,
+     &GfxConfig::god_rays, 0, 1, 1, kOnOff, nullptr},
+    {"god_rays_strength", "God Rays Strength", "Intensity of volumetric light shafts.", kTabPost,
+     &GfxConfig::god_rays_strength, 0, 100, 10, nullptr, "%d%%"},
+    {"ssr", "Screen-Space Reflections", "Real-time reflections on water and glossy floors.", kTabPost,
+     &GfxConfig::ssr, 0, 1, 1, kOnOff, nullptr},
+    {"ssr_strength", "SSR Strength", "Intensity of screen-space reflections.", kTabPost,
+     &GfxConfig::ssr_strength, 0, 100, 10, nullptr, "%d%%"},
     {"radial_blur", "Radial Blur", "Speed blur towards the edges of the screen.", kTabPost, &GfxConfig::radial_blur, 0,
      1, 1, kOnOff, nullptr},
     {"radial_strength", "Radial Blur Strength", "Length of the speed blur.", kTabPost, &GfxConfig::radial_strength, 0,
@@ -80,12 +126,24 @@ const std::vector<OptionDesc> kOptions = {
      &GfxConfig::werehog_battle_music, 0, 1, 1, kOnOff, nullptr},
     {"skip_cutscenes", "Skip Cutscenes", "Always Allow lets you skip pre-rendered cutscenes anytime with Start, Enter or Space.", kTabGameplay,
      &GfxConfig::skip_cutscenes, 0, 2, 1, kSkipCutscenes, nullptr},
+    {"controller_icons", "Controller Icons", "Choose button prompts and controller icons (Auto, Xbox, or PlayStation).", kTabGameplay,
+     &GfxConfig::controller_icons, 0, 2, 1, kControllerIcons, nullptr},
+    {"rumble_strength", "Rumble Strength", "Controller vibration intensity.", kTabGameplay,
+     &GfxConfig::rumble_strength, 0, 100, 10, nullptr, "%d%%"},
+    {"vol_master", "Master Volume", "Overall game audio volume.", kTabGameplay,
+     &GfxConfig::vol_master, 0, 100, 5, nullptr, "%d%%"},
+    {"vol_music", "Music Volume", "Background music volume.", kTabGameplay,
+     &GfxConfig::vol_music, 0, 100, 5, nullptr, "%d%%"},
+    {"vol_sfx", "SFX & Voice Volume", "Sound effects and character voices volume.", kTabGameplay,
+     &GfxConfig::vol_sfx, 0, 100, 5, nullptr, "%d%%"},
+    {"discord_rpc", "Discord Rich Presence", "Show current stage and form on Discord.", kTabGameplay,
+     &GfxConfig::discord_rpc, 0, 1, 1, kOnOff, nullptr},
 };
 
 std::mutex g_mutex;
 GfxConfig g_cfg;   // current values (env overrides included)
 GfxConfig g_file;  // values written to the file (env overrides excluded)
-bool g_locked[64] = {};
+bool g_locked[128] = {};
 std::atomic<uint64_t> g_version{1};
 std::once_flag g_loaded;
 
@@ -143,7 +201,7 @@ size_t index_of(const OptionDesc& o) { return size_t(&o - kOptions.data()); }
 const std::vector<OptionDesc>& options() { return kOptions; }
 
 const char* tab_name(int tab) {
-    static const char* const names[kTabCount] = {"GX Fidelity", "HD", "Post-Processing", "Gameplay"};
+    static const char* const names[kTabCount] = {"GX Fidelity", "HD", "Post-Processing", "Gameplay", "Controls"};
     return tab >= 0 && tab < kTabCount ? names[tab] : "";
 }
 
