@@ -47,6 +47,7 @@ target_include_directories(swa_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(swa_recomp PRIVATE -fwrapv -Wall -Wextra)
 
 if(WIN32)
+    target_compile_options(swa_recomp PRIVATE -Wa,-mbig-obj)
     target_link_libraries(swa_recomp PRIVATE
         Freetype::Freetype
         PNG::PNG
@@ -57,7 +58,7 @@ if(WIN32)
         shell32
         advapi32
     )
-    set_target_properties(swa_recomp PROPERTIES OUTPUT_NAME "SonicUnleashedWiiRecompiled")
+    set_target_properties(swa_recomp PROPERTIES OUTPUT_NAME "SonicUnleashedRecompiled")
 else()
     target_link_libraries(swa_recomp PRIVATE
         Freetype::Freetype

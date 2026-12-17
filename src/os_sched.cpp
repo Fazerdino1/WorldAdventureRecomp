@@ -6,16 +6,17 @@
 #include "sdk_hle.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <deque>
 #include <iostream>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 namespace swa {
 
@@ -62,12 +63,57 @@ void (*g_sync_hook)(WiiMemory&) = nullptr;
 void (*g_switch_hook)() = nullptr;
 int (*g_speed_provider)() = nullptr;
 std::mutex g_clock_mutex;
-std::deque<InterruptHandler> g_pending;  // posted by any host thread (the GX thread too), run by the baton holder
+struct PendingItem {
+    InterruptFn fn = nullptr;
+    uint64_t arg = 0;
+    InterruptHandler fallback;
+};
+
+struct PendingRing {
+    static constexpr size_t kCap = 256;
+    std::array<PendingItem, kCap> buf{};
+    size_t head = 0;
+    size_t tail = 0;
+    size_t count = 0;
+    std::vector<PendingItem> overflow;
+
+    bool empty() const { return count == 0 && overflow.empty(); }
+
+    void push(PendingItem&& item) {
+        if (count < kCap) {
+            buf[tail] = std::move(item);
+            tail = (tail + 1) & (kCap - 1);
+            ++count;
+        } else {
+            overflow.push_back(std::move(item));
+        }
+    }
+
+    bool pop(PendingItem& out) {
+        if (count == 0) return false;
+        out = std::move(buf[head]);
+        buf[head].fn = nullptr;
+        buf[head].arg = 0;
+        buf[head].fallback = nullptr;
+        head = (head + 1) & (kCap - 1);
+        --count;
+        if (!overflow.empty()) {
+            buf[tail] = std::move(overflow.front());
+            overflow.erase(overflow.begin());
+            tail = (tail + 1) & (kCap - 1);
+            ++count;
+        }
+        return true;
+    }
+};
+
+PendingRing g_pending;  // posted by any host thread (the GX thread too), run by the baton holder
 std::mutex g_pending_mutex;
 std::atomic<bool> g_has_pending{false};
 std::condition_variable g_pending_cv;  // wakes the idle loop as soon as an interrupt is posted
 std::chrono::steady_clock::time_point g_next_retrace;
 std::chrono::steady_clock::time_point g_next_audio;
+std::chrono::steady_clock::time_point g_next_due;
 
 bool trace() {
     static const bool enabled = [] {
@@ -109,16 +155,25 @@ void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield);
 
 // Runs an interrupt handler on the current host thread, as the CPU would on the interrupted
 // thread's stack, then lets the scheduler preempt if the handler readied a thread.
-void run_in_interrupt(PPCContext& ctx, WiiMemory& mem, const InterruptHandler& handler) {
+template <typename Fn>
+void run_in_interrupt(PPCContext& ctx, WiiMemory& mem, Fn&& fn) {
     PPCContext ictx = ctx;
     ictx.r[1] = (ctx.r[1] - 0x800u) & ~0xFu;
     ictx.msr &= ~kMsrEE;
     PPCContext* const prev_ctx = g_current_ctx;
     swa_set_thread_context(&ictx, &mem);
     g_in_interrupt = true;
-    handler(ictx, mem);
+    fn(ictx, mem);
     g_in_interrupt = false;
     swa_set_thread_context(prev_ctx, &mem);
+}
+
+void run_pending_item(PPCContext& ctx, WiiMemory& mem, const PendingItem& item) {
+    if (item.fn) {
+        run_in_interrupt(ctx, mem, [&](PPCContext& ictx, WiiMemory& m) { item.fn(ictx, m, item.arg); });
+    } else if (item.fallback) {
+        run_in_interrupt(ctx, mem, [&](PPCContext& ictx, WiiMemory& m) { item.fallback(ictx, m); });
+    }
 }
 
 // Raises a hardware interrupt through the handler the guest installed with __OSSetInterruptHandler
@@ -137,23 +192,23 @@ void raise_interrupt(PPCContext& ctx, WiiMemory& mem, uint32_t interrupt) {
 bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     bool delivered = false;
     if (g_has_pending.load(std::memory_order_acquire)) {
+        std::array<PendingItem, 32> batch;
         for (;;) {
-            InterruptHandler h;
+            size_t count = 0;
             {
                 std::lock_guard lk(g_pending_mutex);
-                if (g_pending.empty()) {
-                    g_has_pending.store(false, std::memory_order_relaxed);
-                    break;
-                }
-                h = std::move(g_pending.front());
-                g_pending.pop_front();
+                while (count < batch.size() && g_pending.pop(batch[count])) ++count;
                 if (g_pending.empty()) g_has_pending.store(false, std::memory_order_relaxed);
             }
-            run_in_interrupt(ctx, mem, h);
-            delivered = true;
+            if (count == 0) break;
+            for (size_t i = 0; i < count; ++i) {
+                run_pending_item(ctx, mem, batch[i]);
+                delivered = true;
+            }
         }
     }
     const auto now = sched_clock();
+    if (now < g_next_due) return delivered;
     if (now >= g_next_retrace) {
         const auto rp = retrace_period();
         g_next_retrace += rp;
@@ -167,6 +222,7 @@ bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
         raise_interrupt(ctx, mem, kIntrDSPAI);
         delivered = true;
     }
+    g_next_due = std::min(g_next_retrace, g_next_audio);
     return delivered;
 }
 
@@ -294,6 +350,7 @@ void sched_adopt_current_thread(WiiMemory& mem) {
     g_started.insert(t_self);
     g_next_retrace = sched_clock() + retrace_period();
     g_next_audio = sched_clock() + kAudioPeriod;
+    g_next_due = std::min(g_next_retrace, g_next_audio);
 }
 
 void sched_poll(PPCContext& ctx, WiiMemory& mem) {
@@ -304,6 +361,7 @@ void sched_poll(PPCContext& ctx, WiiMemory& mem) {
     }
     static uint32_t poll_cnt = 0;
     if (g_sync_hook && (++poll_cnt & 3u) == 0u) g_sync_hook(mem);
+    if (!g_has_pending.load(std::memory_order_acquire) && sched_clock() < g_next_due) return;
     if (!deliver_due(ctx, mem)) return;
     if (mem.read32(kRunQueueHintAddr) != 0u) {
         PPCContext sctx = ctx;  // the interrupted code's registers must survive the switch untouched
@@ -311,13 +369,24 @@ void sched_poll(PPCContext& ctx, WiiMemory& mem) {
     }
 }
 
-void sched_post_interrupt(InterruptHandler handler) {
+void sched_post_interrupt(InterruptFn fn, uint64_t arg) {
+    if (!fn) return;
     {
         std::lock_guard lk(g_pending_mutex);
-        g_pending.push_back(std::move(handler));
+        g_pending.push(PendingItem{fn, arg, nullptr});
         g_has_pending.store(true, std::memory_order_release);
     }
-    g_pending_cv.notify_all();
+    g_pending_cv.notify_one();
+}
+
+void sched_post_interrupt(InterruptHandler handler) {
+    if (!handler) return;
+    {
+        std::lock_guard lk(g_pending_mutex);
+        g_pending.push(PendingItem{nullptr, 0, std::move(handler)});
+        g_has_pending.store(true, std::memory_order_release);
+    }
+    g_pending_cv.notify_one();
 }
 
 bool sched_in_interrupt() { return g_in_interrupt; }

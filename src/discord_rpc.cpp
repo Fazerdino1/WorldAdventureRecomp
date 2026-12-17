@@ -225,7 +225,7 @@ void update(bool werehog, float fps) {
 #endif
     const char* form = werehog ? "Werehog (Nuit)" : "Sonic (Jour)";
     std::snprintf(buf, sizeof(buf),
-                  "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%d,\"activity\":{\"details\":\"Sonic Unleashed Wii "
+                  "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%d,\"activity\":{\"details\":\"Sonic Unleashed "
                   "Recompiled - %s\",\"state\":\"%s | %.0f FPS\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"1\"}",
                   pid, g_stage.c_str(), form, double(fps), static_cast<long long>(g_start_time));
     send_frame(1, buf);

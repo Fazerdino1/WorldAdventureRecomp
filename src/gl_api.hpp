@@ -5,6 +5,16 @@
 
 #include <GL/glcorearb.h>
 
+#ifndef GL_TIME_ELAPSED
+#define GL_TIME_ELAPSED 0x88BF
+#endif
+#ifndef GL_QUERY_RESULT
+#define GL_QUERY_RESULT 0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
+
 namespace swa::glapi {
 
 #define SWA_GL_FUNCS(X)                                                                              \
@@ -22,6 +32,7 @@ namespace swa::glapi {
     X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D)                                            \
     X(PFNGLGENERATEMIPMAPPROC, GenerateMipmap) X(PFNGLACTIVETEXTUREPROC, ActiveTexture)               \
     X(PFNGLDRAWARRAYSPROC, DrawArrays) X(PFNGLDRAWELEMENTSPROC, DrawElements)                         \
+    X(PFNGLDRAWELEMENTSBASEVERTEXPROC, DrawElementsBaseVertex)                                        \
     X(PFNGLGENBUFFERSPROC, GenBuffers)                                                                \
     X(PFNGLBINDBUFFERPROC, BindBuffer) X(PFNGLBUFFERDATAPROC, BufferData)                             \
     X(PFNGLBUFFERSUBDATAPROC, BufferSubData)                                                          \
@@ -49,7 +60,10 @@ namespace swa::glapi {
     X(PFNGLBINDRENDERBUFFERPROC, BindRenderbuffer)                                                    \
     X(PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC, RenderbufferStorageMultisample)                        \
     X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer)                                      \
-    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) X(PFNGLREADPIXELSPROC, ReadPixels)
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) X(PFNGLREADPIXELSPROC, ReadPixels)   \
+    X(PFNGLGENQUERIESPROC, GenQueries) X(PFNGLDELETEQUERIESPROC, DeleteQueries)                       \
+    X(PFNGLBEGINQUERYPROC, BeginQuery) X(PFNGLENDQUERYPROC, EndQuery)                                 \
+    X(PFNGLGETQUERYOBJECTUI64VPROC, GetQueryObjectui64v)
 
 struct Gl {
 #define SWA_GL_DECLARE(type, name) type name = nullptr;

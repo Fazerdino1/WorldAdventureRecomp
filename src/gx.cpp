@@ -141,15 +141,18 @@ void xf_write(uint32_t addr, uint32_t v) {
     }
 }
 
+void gx_irq_trampoline(PPCContext& ctx, WiiMemory& m, uint64_t arg) {
+    const uint32_t irq = uint32_t(arg);
+    const uint32_t table = m.read32(0x8086F690u);
+    const uint32_t handler = table ? m.read32(table + irq * 4u) : 0u;
+    if (!handler) return;
+    ctx.r[3] = irq;
+    ctx.r[4] = m.read32(0x800000D4u);
+    swa_call(ctx, m, handler);
+}
+
 void raise(WiiMemory&, uint32_t irq) {
-    sched_post_interrupt([irq](PPCContext& ctx, WiiMemory& m) {
-        const uint32_t table = m.read32(0x8086F690u);
-        const uint32_t handler = table ? m.read32(table + irq * 4u) : 0u;
-        if (!handler) return;
-        ctx.r[3] = irq;
-        ctx.r[4] = m.read32(0x800000D4u);
-        swa_call(ctx, m, handler);
-    });
+    sched_post_interrupt(gx_irq_trampoline, irq);
 }
 
 float s11(uint32_t v) {
@@ -182,7 +185,8 @@ void efb_copy(WiiMemory& mem, uint32_t cmd) {
     gxgl::efb_copy(mem, cp);
     if (cp.to_xfb) {
         if (g_frames == g_trace_live_frame) std::printf("  [trace] frame %llu: %llu draws\n", (unsigned long long)g_frames, (unsigned long long)g_draws);
-        if ((g_frames & 31u) == 0u) {
+        static const bool poll_trace = std::getenv("SWA_TRACE_POLL") != nullptr;
+        if (poll_trace && (g_frames & 31u) == 0u) {
             if (std::FILE* req = std::fopen("trace_request", "r")) {
                 std::fclose(req);
                 std::remove("trace_request");
@@ -908,7 +912,7 @@ const gxgl::DrawState& draw_state() {
     st.scissor[1] = int(g_bp[0x20] & 0x7FF) - yoff;
     st.scissor[2] = int((g_bp[0x21] >> 12) & 0x7FF) - xoff + 1;
     st.scissor[3] = int(g_bp[0x21] & 0x7FF) - yoff + 1;
-    st.is_hud_2d = (g_xf[0x1026] == 1) && (((g_bp[0x40] >> 4) & 1) == 0);
+    st.is_hud_2d = (g_xf[0x1026] == 1) && (((g_bp[0x40] & 1) == 0) || (((g_bp[0x40] >> 4) & 1) == 0));
     g_bp_dirty = false;
     return st;
 }

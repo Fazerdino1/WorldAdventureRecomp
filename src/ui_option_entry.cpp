@@ -1,6 +1,6 @@
 // "Graphics Settings" entry under the game's Options menu.
 //
-// The Options menu (ui_option_wii, code 0x803559AC-0x80359554) is a prebuilt layout with seven rows
+// The Options menu (code 0x803559AC-0x80359554) is a prebuilt layout with seven rows
 // index_01..07; its texts are textures, so a real row cannot be added. Instead the menu object is
 // watched. 0x80358144 is its per-frame update, in every state (row list, sub-window, info, pointer
 // mode): it tells the overlay the screen is shown, so the injected row never drops out. 0x8035778C moves

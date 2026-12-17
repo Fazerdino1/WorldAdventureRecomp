@@ -11,6 +11,7 @@ src/generated_rso/
 
 # Build output
 build/
+cache/
 tools/__pycache__/
 
 # Third-party binaries

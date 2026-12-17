@@ -5,6 +5,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef CreateWindow
+#undef CreateWindow
+#endif
+#ifdef DrawState
+#undef DrawState
+#endif
 #else
 #include <dlfcn.h>
 #endif
@@ -40,7 +46,7 @@ struct DynLib {
     T sym(const char* symbol) const {
         if (!handle) return nullptr;
 #ifdef _WIN32
-        return reinterpret_cast<T>(::GetProcAddress(handle, symbol));
+        return reinterpret_cast<T>(reinterpret_cast<void*>(::GetProcAddress(handle, symbol)));
 #else
         return reinterpret_cast<T>(::dlsym(handle, symbol));
 #endif

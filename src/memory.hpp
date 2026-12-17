@@ -13,6 +13,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef CreateWindow
+#undef CreateWindow
+#endif
+#ifdef DrawState
+#undef DrawState
+#endif
 #else
 #include <sys/mman.h>
 #include <unistd.h>

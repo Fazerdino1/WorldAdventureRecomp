@@ -18,7 +18,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <thread>
 #include <unordered_map>
 #include <mutex>
@@ -188,40 +190,103 @@ void hle_airdrag_guard(PPCContext& ctx, WiiMemory& mem) {
 }
 
 // 0x80020868 Daytime Sonic eKEYATTACH constructor:
-// Patch the Classic Controller table in RAM (0x80705BA0 + 616, 22 x 28 bytes) to match the
-// PS3 / Xbox 360 layout (with Boost on LT + X) without affecting menus or Werehog controls.
+// Classic Controller table at 0x80705BA0 + 616 maps PC/controller bindings cleanly with no Boost/Drift overlap.
 RecompFunc g_lifted_day_sonic_key_attach = nullptr;
+RecompFunc g_lifted_system_key_attach = nullptr;
+RecompFunc g_lifted_werehog_key_attach = nullptr;
+RecompFunc g_lifted_werehog_qte = nullptr;
 
 void hle_day_sonic_key_attach(PPCContext& ctx, WiiMemory& mem) {
     constexpr uint32_t kTable = 0x80705BA0u + 616u;  // Classic Controller table for Daytime Sonic
     constexpr uint32_t kA = 0x0010u, kB = 0x0020u, kX = 0x0040u, kY = 0x0080u;
-    constexpr uint32_t kR = 0x0200u, kZL = 0x0400u, kZR = 0x0800u;
+    constexpr uint32_t kZL = 0x0400u, kZR = 0x0800u;
     const auto set1 = [&](uint32_t idx, uint32_t b1) {
         const uint32_t e = kTable + idx * 28u;
         mem.write32(e + 8u, 0x01000000u);
         mem.write32(e + 12u, b1);
         mem.write32(e + 16u, 0u);
     };
-    const auto set2 = [&](uint32_t idx, uint32_t b1, uint32_t b2) {
-        const uint32_t e = kTable + idx * 28u;
-        mem.write32(e + 8u, 0x02010000u);  // 2 buttons OR-ed
-        mem.write32(e + 12u, b1);
-        mem.write32(e + 16u, b2);
-    };
-    set2(0, kB, kZR);    // Slide / Crouch: B or RT
-    set1(1, kA);         // Jump: A
-    set2(2, kZL, kX);    // Boost (ground): LT or X
-    set2(3, kZL, kX);    // Air Boost: LT or X
-    set2(4, kA, kX);     // Homing Attack / Air Action: A or X
-    set2(5, kZL, kX);    // Boost (water / rail): LT or X
-    set2(6, kB, kZR);    // Drift: B or RT
-    set2(7, kB, kZR);    // Stomp: B or RT
-    // [8]=LB Quick Step Left, [9]=RB Quick Step Right (already PS3/360)
-    set2(14, kA, kX);    // Homing Attack trigger: A or X
-    set2(16, kB, kZR);   // Secondary slide/stomp: B or RT
+    set1(0, kZL);        // Drift (0x4000, sub_80110F6C): LT ONLY (separate from B Slide)
+    set1(1, kA);         // Jump (0x0001): A (Space)
+    set1(2, kX);         // Boost ground (0x0008, sub_80112D8C): RT ONLY (separate from X Homing Attack)
+    set1(3, kZR);        // Homing Attack (0x0010, sub_80112DF4): X ONLY (separate from RT Boost)
+    set1(4, kZR);        // Homing Attack air (0x8000, sub_80112DF4): X ONLY
+    set1(5, kY);         // Light Speed Dash (0x0400, sub_8011CD14): Y (E)
+    set1(6, kB);         // Slide / Squat (0x1000, sub_8011113C): B ONLY (separate from LT Drift)
+    set1(7, kB);         // Stomp (0x0200, sub_8011B114): B (C)
+    // [8]=LB Quick Step Left, [9]=RB Quick Step Right
+    set1(14, kX);        // Air Boost / Special Boost (0x0800, sub_802DF1D0): RT ONLY
+    set1(16, kB);        // Secondary slide/stomp (0x800000): B
     // [17..20] QTE face buttons kept intact
-    set2(21, kY, kR);    // Light Speed Dash / Context: Y or RB
+    set1(21, kY);        // Context Action (0x1000000): Y (E)
     g_lifted_day_sonic_key_attach(ctx, mem);
+}
+
+// 0x80020690 CPadInfoSystem eKEYATTACH constructor (table 0x80705350 + 592):
+// ensure no system/menu action requires Wii Remote motion/shake.
+void hle_system_key_attach(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t kTable = 0x80705350u + 592u;
+    constexpr uint32_t kA = 0x0010u, kB = 0x0020u;
+    const auto set1 = [&](uint32_t idx, uint32_t b1) {
+        const uint32_t e = kTable + idx * 28u;
+        mem.write32(e + 8u, 0x01000000u);
+        mem.write32(e + 12u, b1);
+        mem.write32(e + 16u, 0u);
+    };
+    set1(17, kB);  // replace motion shake bit 0x00100000 with B
+    set1(18, kA);  // replace empty/mode-5 entry with A
+    g_lifted_system_key_attach(ctx, mem);
+}
+
+// 0x803BA038 CPadInfoWerehog (CEvilSonic) eKEYATTACH constructor (Classic table 0x8072A0F0 + 308):
+// [0]=Y Heavy Attack, [1]=X Light Attack, [2]=A Jump, [3]=B Grab/Finish,
+// [4]=RB Unleashed Mode (fixes broken b1=0/b2=0x0c00 and avoids RT Sprint conflict),
+// [5]=B Contextual Grab/Pole/Carry, [6]=LB Guard/Shield. Zero motion/shake required.
+void hle_werehog_key_attach(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t kTable = 0x8072A0F0u + 308u;
+    constexpr uint32_t kA = 0x0010u, kB = 0x0020u, kX = 0x0040u, kY = 0x0080u;
+    constexpr uint32_t kL = 0x0100u, kR = 0x0200u;
+    const auto set1 = [&](uint32_t idx, uint32_t b1) {
+        const uint32_t e = kTable + idx * 28u;
+        mem.write32(e + 8u, 0x01000000u);
+        mem.write32(e + 12u, b1);
+        mem.write32(e + 16u, 0u);
+    };
+    set1(0, kY);  // Heavy Attack: Y / K
+    set1(1, kX);  // Light Attack: X / J
+    set1(2, kA);  // Jump / Double Jump: A / Space
+    set1(3, kB);  // Grab / Finish / Interact: B / E
+    set1(4, kR);  // Unleashed Mode: RB / Q
+    set1(5, kB);  // Grab Pole / Ledge / Carry: B / E
+    set1(6, kL);  // Guard / Shield: LB / LShift
+    g_lifted_werehog_key_attach(ctx, mem);
+}
+
+// 0x801A0D0C Werehog QTE / Finish prompt check:
+// Classic Controller maps prompts 1..4 to A/B/X/Y; if any motion prompt (7..9) is ever queried,
+// allow any face button (A/B/X/Y) to pass cleanly with zero shake.
+// Note: sub_801A0D0C writes 2u (FAIL) to qte_state+20 whenever a face button (pad+8 & 0x00F0) is
+// pressed on a motion prompt (7..9) because r30 is 0x20/0x40/0x80 while Classic mode only sets
+// r31 bits 0x02..0x10; so we must accept face-button presses even when g_lifted_werehog_qte set 2u.
+void hle_werehog_qte_check(PPCContext& ctx, WiiMemory& mem) {
+    const uint32_t player = ctx.r[3];
+    const uint32_t qte_state = ctx.r[4];
+    g_lifted_werehog_qte(ctx, mem);
+    if (!qte_state) return;
+    const uint32_t prompt = mem.read32(qte_state + 16u);
+    if (prompt >= 7u && prompt <= 9u && mem.read32(qte_state + 20u) != 1u) {
+        const PPCContext saved = ctx;
+        swa_call(ctx, mem, 0x80008860u);  // CPadManager::GetInstance
+        ctx.r[4] = 0u;
+        swa_call(ctx, mem, 0x8001EE9Cu);  // GetPadInfo(0)
+        const uint32_t pad = ctx.r[3];
+        ctx = saved;
+        const uint32_t trig = pad ? mem.read32(pad + 8u) : 0u;
+        const bool wiimote_mode = player && mem.read8(player + 1062u) == 1u;
+        if ((trig & 0x00F0u) != 0u && (!wiimote_mode || (trig & 0x1800u) == 0u)) {
+            mem.write32(qte_state + 20u, 1u);
+        }
+    }
 }
 
 // 0x801BC78C Werehog input / double-tap detector(blk, ...):
@@ -446,6 +511,7 @@ void hle_conf_get_aspect_ratio(PPCContext& ctx, WiiMemory&) {
 // 0x802217C4 SoundStreamManager::PlayStart_SonicBattleBGM() and 0x80221254 PlayBGM():
 // Optional toggle in Gameplay settings to keep Night stage BGM during Werehog fights.
 RecompFunc g_lifted_battle_bgm_start = nullptr;
+RecompFunc g_lifted_evil_battle_bgm_start = nullptr;
 RecompFunc g_lifted_play_bgm = nullptr;
 
 void hle_werehog_battle_bgm_start(PPCContext& ctx, WiiMemory& mem) {
@@ -453,15 +519,29 @@ void hle_werehog_battle_bgm_start(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_battle_bgm_start(ctx, mem);
 }
 
-void hle_sound_play_bgm(PPCContext& ctx, WiiMemory& mem) {
-    if (gfx::get().werehog_battle_music == 0 && ctx.r[4] >= 0x80000000u && ctx.r[4] < 0x93FFF000u &&
-        mem.read32(ctx.r[4]) == 0x21u) {
+void hle_werehog_evil_battle_bgm_start(PPCContext& ctx, WiiMemory& mem) {
+    if (gfx::get().werehog_battle_music == 0) {
         static bool logged = false;
         if (!logged) {
-            std::cout << "[Gameplay] Werehog battle music blocked (BGM 0x21)\n";
+            std::cout << "[Gameplay] Werehog night battle music blocked (PlayStart_EvilBattleBGM)\n";
             logged = true;
         }
         return;
+    }
+    g_lifted_evil_battle_bgm_start(ctx, mem);
+}
+
+void hle_sound_play_bgm(PPCContext& ctx, WiiMemory& mem) {
+    if (gfx::get().werehog_battle_music == 0 && ctx.r[4] >= 0x80000000u && ctx.r[4] < 0x93FFF000u) {
+        const uint32_t bgm_id = mem.read32(ctx.r[4]);
+        if ((bgm_id >= 0x0Du && bgm_id <= 0x11u) || bgm_id == 0x21u) {
+            static bool logged = false;
+            if (!logged) {
+                std::cout << "[Gameplay] Werehog battle music blocked (BGM 0x" << std::hex << bgm_id << std::dec << ")\n";
+                logged = true;
+            }
+            return;
+        }
     }
     g_lifted_play_bgm(ctx, mem);
 }
@@ -591,7 +671,7 @@ void hle_wpad_control(PPCContext& ctx, WiiMemory& mem) {
     ctx.r[3] = result;
 }
 
-// 0x803AF020 ControllerWarning::CheckAndShow: suppressed for native PC launch
+// 0x803AF020 / 0x803AF208 / 0x803AEF50 Controller caution & disconnect popups: suppressed for native PC launch
 void hle_nop_warn(PPCContext&, WiiMemory&) {}
 
 // 0x8001F564 CPadManager::PadMotorStart / 0x8001F62C PadMotorStop -> SDL2 Rumble
@@ -626,12 +706,21 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
     ++frame;
     if (gfx::get().werehog_battle_music == 0) {
         const uint32_t ssm = mem.read32(0x8086F0C0u);  // SoundStreamManager::s_pInstance
-        if (ssm >= 0x80000000u && ssm < 0x93FFF000u && mem.read32(ssm + 412u) != 0u) {
-            const PPCContext saved = ctx;
-            ctx.r[3] = ssm;
-            swa_call(ctx, mem, 0x80221880u);  // PlayFinish_SonicBattleBGM
-            ctx = saved;
-            std::cout << "[Gameplay] Stopped active Werehog battle music\n";
+        if (ssm >= 0x80000000u && ssm < 0x93FFF000u) {
+            if (mem.read32(ssm + 400u) != 0u) {
+                const PPCContext saved = ctx;
+                ctx.r[3] = ssm;
+                swa_call(ctx, mem, 0x802216A4u);  // PlayFinish_EvilBattleBGM
+                ctx = saved;
+                std::cout << "[Gameplay] Stopped active Werehog night battle music\n";
+            }
+            if (mem.read32(ssm + 412u) != 0u) {
+                const PPCContext saved = ctx;
+                ctx.r[3] = ssm;
+                swa_call(ctx, mem, 0x80221880u);  // PlayFinish_SonicBattleBGM
+                ctx = saved;
+                std::cout << "[Gameplay] Stopped active Werehog battle music\n";
+            }
         }
     }
     // SWA_INPUT_SCRIPT=start-end:hexbuttons,...: scripted presses (KPAD sample counter), for testing
@@ -648,14 +737,16 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         return v;
     }();
     uint32_t hold = gxgl::wpad_buttons();
-    for (const auto& s : script)
-        if (frame >= s[0] && frame <= s[1]) hold |= s[2];
+    if (!script.empty()) {
+        for (const auto& s : script)
+            if (frame >= s[0] && frame <= s[1]) hold |= s[2];
+    }
     // SWA_INPUT_FILE: "hexbuttons [stickx sticky]" read continuously (remote control for testing)
     static const char* input_file = std::getenv("SWA_INPUT_FILE");
     static uint32_t file_hold = 0;
     static float file_sx = 0, file_sy = 0, file_px = 0, file_py = 0;
     static bool file_ptr = false;
-    if (input_file && frame % 4 == 0) {
+    if (input_file && (frame & 3u) == 0u) {
         if (FILE* f = std::fopen(input_file, "r")) {
             unsigned bits = 0;
             float fx = 0, fy = 0, fpx = 0, fpy = 0;
@@ -689,10 +780,12 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
     const bool nshake = !classic && !menu && gxgl::wpad_nunchuk_shake();
     const gxgl::ClassicState cl = classic && !menu ? gxgl::wpad_classic() : gxgl::ClassicState{};
     if (classic && !input_file && script.empty()) hold = 0;  // keep scripted/file test input intact
+    // Block WPAD_BUTTON_HOME (0x8000) and WPAD_CL_HOME (0x0800) so the HomeButton2 Wii HOME Menu can never open
+    hold &= ~0x8000u;
+    const uint32_t cl_raw_hold = cl.hold & ~0x0800u;
     ensure_wpad_cbs(mem);
     mem.write8(mem.read32(0x8080F050u) + 2241u, classic ? 2u : 1u);  // devType
 
-    mem.zero_bytes(buf, 0x84u);
     // Edges are computed once per video frame so every KPADRead of that frame sees the same press
     static uint32_t edge_frame = ~0u, trig = 0, release = 0, frame_hold = 0;
     static uint32_t cl_prev = 0, cl_trig = 0, cl_release = 0, cl_hold = 0;
@@ -703,18 +796,10 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         release = prev & ~hold;
         prev = hold;
         frame_hold = hold;
-        cl_trig = cl.hold & ~cl_prev;
-        cl_release = cl_prev & ~cl.hold;
-        cl_prev = cl_hold = cl.hold;
+        cl_trig = cl_raw_hold & ~cl_prev;
+        cl_release = cl_prev & ~cl_raw_hold;
+        cl_prev = cl_hold = cl_raw_hold;
     }
-    mem.write32(buf + 0x00u, frame_hold);
-    mem.write32(buf + 0x04u, trig);
-    mem.write32(buf + 0x08u, release);
-    // Acceleration is patched per sample below (a shake is analysed over the whole 200 Hz sample stream)
-    mem.write_f32(buf + 0x10u, -1.0f);
-    mem.write_f32(buf + 0x18u, 1.0f);  // acc_value
-    // Pointer: only valid while aimed (mouse inside the window); otherwise the Wii Remote "points
-    // away" and menus are driven with the D-pad / stick, as on a real console.
     float px = 0, py = 0;
     bool aimed = false;
     if (input_file && file_ptr) {
@@ -725,58 +810,97 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         aimed = !menu && gxgl::wpad_pointer(px, py);
     }
     if (!aimed) px = py = 2.0f;  // off screen
-    mem.write_f32(buf + 0x20u, px);  // pos
-    mem.write_f32(buf + 0x24u, py);
-    mem.write_f32(buf + 0x34u, 1.0f);   // horizon
-    mem.write_f32(buf + 0x48u, 1.0f);   // dist
-    mem.write_f32(buf + 0x54u, 1.0f);   // acc_vertical
-    mem.write8(buf + 0x5Du, 0u);        // wpad_err: none
-    mem.write8(buf + 0x5Eu, aimed ? 2u : 0u);  // dpd_valid_fg
+
+    // Pre-build one zeroed, pre-swapped BE KPADStatus template (avoids redundant zeroed guest memory writes)
+    alignas(4) uint8_t be_buf[0x84u]{};
+    const auto put_be32 = [&](uint32_t off, uint32_t v) {
+        const uint32_t be = __builtin_bswap32(v);
+        std::memcpy(be_buf + off, &be, 4u);
+    };
+    const auto put_bef32 = [&](uint32_t off, float f) { put_be32(off, std::bit_cast<uint32_t>(f)); };
+
+    put_be32(0x00u, frame_hold);
+    put_be32(0x04u, trig);
+    put_be32(0x08u, release);
+    put_bef32(0x10u, -1.0f);  // acc.y resting
+    put_bef32(0x18u, 1.0f);   // acc_value resting
+    put_bef32(0x20u, px);
+    put_bef32(0x24u, py);
+    put_bef32(0x34u, 1.0f);   // horizon
+    put_bef32(0x48u, 1.0f);   // dist
+    put_bef32(0x54u, 1.0f);   // acc_vertical
+    be_buf[0x5Eu] = aimed ? 2u : 0u;  // dpd_valid_fg (wpad_err at 0x5D is already 0)
     if (classic) {
-        mem.write8(buf + 0x5Cu, 2u);     // dev_type: WPAD_DEV_CLASSIC
-        mem.write8(buf + 0x5Fu, 7u);     // data_format: WPAD_FMT_CLASSIC_ACC
-        mem.write32(buf + 0x60u, cl_hold);  // ex_status.cl
-        mem.write32(buf + 0x64u, cl_trig);
-        mem.write32(buf + 0x68u, cl_release);
-        mem.write_f32(buf + 0x6Cu, cl.lx);
-        mem.write_f32(buf + 0x70u, cl.ly);
+        be_buf[0x5Cu] = 2u;  // WPAD_DEV_CLASSIC
+        be_buf[0x5Fu] = 7u;  // WPAD_FMT_CLASSIC_ACC
+        put_be32(0x60u, cl_hold);
+        put_be32(0x64u, cl_trig);
+        put_be32(0x68u, cl_release);
+        put_bef32(0x6Cu, cl.lx);
+        put_bef32(0x70u, cl.ly);
         g_fed_lx = cl.lx;
         g_fed_ly = cl.ly;
-        mem.write_f32(buf + 0x74u, cl.rx);
-        mem.write_f32(buf + 0x78u, cl.ry);
-        mem.write_f32(buf + 0x7Cu, cl.lt);
-        mem.write_f32(buf + 0x80u, cl.rt);
+        put_bef32(0x74u, cl.rx);
+        put_bef32(0x78u, cl.ry);
+        put_bef32(0x7Cu, cl.lt);
+        put_bef32(0x80u, cl.rt);
     } else {
-        mem.write8(buf + 0x5Cu, 1u);        // dev_type: WPAD_DEV_FREESTYLE (Nunchuk)
-        mem.write8(buf + 0x5Fu, 4u);        // data_format: WPAD_FMT_FREESTYLE_ACC
-        mem.write_f32(buf + 0x60u, sx);     // Nunchuk stick
-        mem.write_f32(buf + 0x64u, sy);
-        mem.write_f32(buf + 0x6Cu, -1.0f);  // Nunchuk acc
-        mem.write_f32(buf + 0x74u, 1.0f);
+        be_buf[0x5Cu] = 1u;  // WPAD_DEV_FREESTYLE
+        be_buf[0x5Fu] = 4u;  // WPAD_FMT_FREESTYLE_ACC
+        put_bef32(0x60u, sx);
+        put_bef32(0x64u, sy);
+        put_bef32(0x6Cu, -1.0f);
+        put_bef32(0x74u, 1.0f);
     }
 
-    // A real Wii Remote reports at 200 Hz and KPADRead returns every sample since the last call (newest
-    // first): the game detects a shake from that stream, so emit as many samples as the elapsed time
-    // holds, each with the acceleration of a ~6 Hz swing peaking around 3.5 g.
+    // Avoid steady_clock::now() on repeated same-frame polls unless shake synthesis is active.
     using clk = std::chrono::steady_clock;
     static clk::time_point last_read = clk::now();
+    static uint32_t last_clock_vi = ~0u;
     static uint64_t sample_no = 0;
-    const clk::time_point now = clk::now();
-    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_read).count();
-    last_read = now;
-    const uint32_t n = std::clamp<uint32_t>(uint32_t(elapsed_us / 5000), 1u, std::min<uint32_t>(length, 16u));
-    sample_no += n;
     static float prev_mag = 1.0f;
+    uint32_t n = 1u;
+    if (shake || nshake || vi_frame != last_clock_vi) {
+        const clk::time_point now = clk::now();
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_read).count();
+        last_read = now;
+        last_clock_vi = vi_frame;
+        if (shake || nshake) {
+            n = std::clamp<uint32_t>(uint32_t(elapsed_us / 5000), 1u, std::min<uint32_t>(length, 16u));
+        } else if (elapsed_us > 5000 && length > 1u) {
+            n = std::min<uint32_t>(uint32_t(elapsed_us / 5000), std::min<uint32_t>(length, 4u));
+        }
+    }
+    sample_no += n;
+
+    uint8_t* dst = mem.translate(buf, n * 0x84u);
+    if (__builtin_expect(dst != nullptr, 1) && !shake && !nshake) {
+        prev_mag = 1.0f;
+        std::memcpy(dst, be_buf, 0x84u);
+        for (uint32_t k = 1u; k < n; ++k) {
+            uint8_t* sb = dst + k * 0x84u;
+            std::memcpy(sb, be_buf, 0x84u);
+            std::memset(sb + 0x04u, 0, 8u);  // clear trig/release on older samples
+            if (classic) std::memset(sb + 0x64u, 0, 8u);
+        }
+        ctx.r[3] = n;
+        return;
+    }
+
     for (uint32_t k = 0; k < n; ++k) {
         const uint32_t sb = buf + k * 0x84u;
+        mem.write_bytes(sb, be_buf, 0x84u);
         if (k > 0) {
-            mem.write_bytes(sb, mem.translate(buf, 0x84u), 0x84u);
             mem.write32(sb + 0x04u, 0u);  // a press/release edge belongs to the newest sample only
             mem.write32(sb + 0x08u, 0u);
             if (classic) {
                 mem.write32(sb + 0x64u, 0u);
                 mem.write32(sb + 0x68u, 0u);
             }
+        }
+        if (!shake && !nshake) {
+            if (k == 0) prev_mag = 1.0f;
+            continue;
         }
         const float t = float(sample_no - k) / 200.0f;
         const float w = 2.0f * 3.14159265f * 6.0f * t;
@@ -791,7 +915,6 @@ void hle_kpad_read(PPCContext& ctx, WiiMemory& mem) {
         mem.write_f32(sb + 0x1Cu, std::fabs(mag - prev_mag));  // acc_speed
         if (k == 0) prev_mag = mag;
         if (classic) continue;
-        // Nunchuk acceleration (ex_status.fs.acc / acc_value / acc_speed), same swing when shaken
         const float nx = nshake ? 3.0f * std::sin(w + 0.4f) : 0.0f;
         const float ny = nshake ? -1.0f + 2.5f * std::sin(w + 1.2f) : -1.0f;
         const float nz = nshake ? 2.0f * std::sin(w + 2.0f) : 0.0f;
@@ -997,9 +1120,11 @@ uint32_t swa_mftbu() {
 // Direct-indexed dispatch for MEM1 code (main.dol and the module loaded on the heap)
 constexpr uint32_t kFlatBase = 0x80000000u, kFlatSize = 0x01800000u;
 RecompFunc* alloc_flat_table() {
+#ifndef _WIN32
     constexpr size_t bytes = (kFlatSize / 4u) * sizeof(RecompFunc);
     void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != MAP_FAILED) return static_cast<RecompFunc*>(p);
+#endif
     return static_cast<RecompFunc*>(std::calloc(kFlatSize / 4u, sizeof(RecompFunc)));
 }
 RecompFunc* const g_flat = alloc_flat_table();
@@ -1166,10 +1291,10 @@ void hle_strcpy(PPCContext& ctx, WiiMemory& mem) {
 }
 
 template <uint32_t First>
-void hle_savefpr(PPCContext& ctx, WiiMemory& mem) {
-    const uint32_t count = 32u - First;
+[[gnu::hot]] void hle_savefpr(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t count = 32u - First;
     const uint32_t base = ctx.r[11] - count * 8u;
-    if (uint8_t* p = mem.translate(base, count * 8u)) {
+    if (uint8_t* p = mem.translate(base, count * 8u); __builtin_expect(p != nullptr, 1)) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint64_t be = __builtin_bswap64(std::bit_cast<uint64_t>(ctx.f[First + i]));
             std::memcpy(p + i * 8u, &be, 8u);
@@ -1180,10 +1305,10 @@ void hle_savefpr(PPCContext& ctx, WiiMemory& mem) {
 }
 
 template <uint32_t First>
-void hle_restfpr(PPCContext& ctx, WiiMemory& mem) {
-    const uint32_t count = 32u - First;
+[[gnu::hot]] void hle_restfpr(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t count = 32u - First;
     const uint32_t base = ctx.r[11] - count * 8u;
-    if (const uint8_t* p = mem.translate(base, count * 8u)) {
+    if (const uint8_t* p = mem.translate(base, count * 8u); __builtin_expect(p != nullptr, 1)) {
         for (uint32_t i = 0; i < count; ++i) {
             uint64_t v;
             std::memcpy(&v, p + i * 8u, 8u);
@@ -1195,10 +1320,10 @@ void hle_restfpr(PPCContext& ctx, WiiMemory& mem) {
 }
 
 template <uint32_t First>
-void hle_savegpr(PPCContext& ctx, WiiMemory& mem) {
-    const uint32_t count = 32u - First;
+[[gnu::hot]] void hle_savegpr(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t count = 32u - First;
     const uint32_t base = ctx.r[11] - count * 4u;
-    if (uint8_t* p = mem.translate(base, count * 4u)) {
+    if (uint8_t* p = mem.translate(base, count * 4u); __builtin_expect(p != nullptr, 1)) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t be = __builtin_bswap32(ctx.r[First + i]);
             std::memcpy(p + i * 4u, &be, 4u);
@@ -1209,10 +1334,10 @@ void hle_savegpr(PPCContext& ctx, WiiMemory& mem) {
 }
 
 template <uint32_t First>
-void hle_restgpr(PPCContext& ctx, WiiMemory& mem) {
-    const uint32_t count = 32u - First;
+[[gnu::hot]] void hle_restgpr(PPCContext& ctx, WiiMemory& mem) {
+    constexpr uint32_t count = 32u - First;
     const uint32_t base = ctx.r[11] - count * 4u;
-    if (const uint8_t* p = mem.translate(base, count * 4u)) {
+    if (const uint8_t* p = mem.translate(base, count * 4u); __builtin_expect(p != nullptr, 1)) {
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t v;
             std::memcpy(&v, p + i * 4u, 4u);
@@ -1341,7 +1466,9 @@ void swa_register_sdk_hle() {
     swa_register_func(0x803E6390u, &hle_dc_zero_range);  // DCZeroRange
     swa_register_func(0x80415E50u, &hle_construct_array);
     swa_register_func(0x8046F9DCu, &hle_wpad_control);
-    swa_register_func(0x803AF020u, &hle_nop_warn);  // suppress Wii Classic Controller boot popup
+    swa_register_func(0x803AF020u, &hle_nop_warn);  // suppress runtime Wii controller disconnect/mismatch popup
+    swa_register_func(0x803AF208u, &hle_nop_warn);  // suppress boot/save/options Classic Controller caution popup
+    swa_register_func(0x803AEF50u, &hle_nop_warn);  // suppress GameCube/Wii pad disconnect caution popup
     g_lifted_pad_motor_start = swa_get_func(0x8001F564u);
     if (g_lifted_pad_motor_start) swa_register_func(0x8001F564u, &hle_pad_motor_start);
     g_lifted_pad_motor_stop = swa_get_func(0x8001F62Cu);
@@ -1351,6 +1478,8 @@ void swa_register_sdk_hle() {
     swa_register_func(0x8043C8D4u, &hle_conf_get_aspect_ratio);
     g_lifted_battle_bgm_start = swa_get_func(0x802217C4u);
     if (g_lifted_battle_bgm_start) swa_register_func(0x802217C4u, &hle_werehog_battle_bgm_start);
+    g_lifted_evil_battle_bgm_start = swa_get_func(0x8022147Cu);
+    if (g_lifted_evil_battle_bgm_start) swa_register_func(0x8022147Cu, &hle_werehog_evil_battle_bgm_start);
     g_lifted_play_bgm = swa_get_func(0x80221254u);
     if (g_lifted_play_bgm) swa_register_func(0x80221254u, &hle_sound_play_bgm);
     g_lifted_check_skip_movie = swa_get_func(0x803374B0u);
@@ -1376,6 +1505,12 @@ void swa_register_sdk_hle() {
     }
     g_lifted_day_sonic_key_attach = swa_get_func(0x80020868u);
     swa_register_func(0x80020868u, &hle_day_sonic_key_attach);
+    g_lifted_system_key_attach = swa_get_func(0x80020690u);
+    if (g_lifted_system_key_attach) swa_register_func(0x80020690u, &hle_system_key_attach);
+    g_lifted_werehog_key_attach = swa_get_func(0x803BA038u);
+    if (g_lifted_werehog_key_attach) swa_register_func(0x803BA038u, &hle_werehog_key_attach);
+    g_lifted_werehog_qte = swa_get_func(0x801A0D0Cu);
+    if (g_lifted_werehog_qte) swa_register_func(0x801A0D0Cu, &hle_werehog_qte_check);
     g_lifted_werehog_input = swa_get_func(0x801BC78Cu);
     swa_register_func(0x801BC78Cu, &hle_werehog_input);
     g_dash_probe = std::getenv("SWA_DASH_PROBE") != nullptr;
@@ -1473,14 +1608,16 @@ void swa_set_thread_context(PPCContext* ctx, WiiMemory* mem) {
     g_current_mem = mem;
 }
 
-void swa_call(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
+[[gnu::hot]] void swa_call(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
     if (__builtin_expect(g_fast_dispatch, 1)) {
         const uint32_t off = vaddr - kFlatBase;
-        RecompFunc fn = off < kFlatSize ? g_flat[off >> 2] : nullptr;
-        if (__builtin_expect(fn != nullptr, 1)) {
-            if (__builtin_expect((++g_total_calls & 0xFFFu) == 0u, 0)) sched_poll(ctx, mem);
-            fn(ctx, mem);
-            return;
+        if (__builtin_expect(off < kFlatSize, 1)) {
+            RecompFunc fn = g_flat[off >> 2];
+            if (__builtin_expect(fn != nullptr, 1)) {
+                if (__builtin_expect((++g_total_calls & 0xFFFu) == 0u, 0)) sched_poll(ctx, mem);
+                fn(ctx, mem);
+                return;
+            }
         }
     }
     swa_call_slow(ctx, mem, vaddr);

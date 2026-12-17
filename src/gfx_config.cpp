@@ -18,6 +18,8 @@ namespace {
 constexpr const char* kPath = "swa_graphics.cfg";
 
 const char* const kOnOff[] = {"Off", "On"};
+const char* const kFogMode[] = {"Off", "Clear HD", "Original"};
+const char* const kTexFilter3d[] = {"Fast Bilinear", "HD Catmull-Rom"};
 const char* const kMipmaps[] = {"Off", "Game", "Game + Generated"};
 const char* const kCull[] = {"Off", "On", "On (flipped)"};
 const char* const kNearClip[] = {"Depth Clamp", "Clip"};
@@ -28,147 +30,150 @@ const char* const kAspect[] = {"4:3", "16:9", "Fill Window"};
 const char* const kDisplayMode[] = {"Windowed", "Fullscreen"};
 const char* const kSkipCutscenes[] = {"Default", "Always Allow", "Auto Skip"};
 const char* const kControllerIcons[] = {"Auto", "Xbox", "PlayStation"};
-const char* const kUiUpscale[] = {"Off", "Super-xBR 2x", "Super-xBR 4x"};
+const char* const kUiUpscale[] = {"Off", "Smooth HD 2x", "Smooth HD 4x"};
 const char* const kShowFps[] = {"Off", "Top-Left", "Top-Right"};
 const char* const kUpscaler[] = {"Off", "AMD FSR 1.0"};
 const char* const kAaMode[] = {"Off", "FXAA", "SMAA", "TAA", "TAA + SMAA"};
 const char* const kFrameGen[] = {"Off", "On (2x -> 120 FPS)"};
 const char* const kHdGrade[] = {"Off", "Day Vibrant", "Night Cinematic", "Auto"};
-const char* const kPresets[] = {"Default (HD)", "Performance", "Balanced", "Ultra HD", "Wii Native", "Custom"};
+const char* const kPresets[] = {"Default (HD)", "Performance", "Balanced", "Ultra HD", "Original (SD)", "Unleashed Best", "Unleashed Next-Gen", "Unleashed Modern PC", "Custom"};
+static_assert(sizeof(kPresets) / sizeof(kPresets[0]) == kPresetCount, "kPresets size mismatch");
 
 const std::vector<OptionDesc> kOptions = {
-    {"fog", "Fog", "Distance fog drawn by the game.", kTabGx, &GfxConfig::fog, 0, 1, 1, kOnOff, nullptr},
-    {"lines_points", "Lines & Points", "Draws the game's line and point effects (trails, sparks).", kTabGx,
+    {"fog", "Fog", "Controls distance fog (Clear HD removes heavy haze while keeping horizons smooth).", kTabGx, &GfxConfig::fog, 0, 2, 1, kFogMode, nullptr},
+    {"lines_points", "Lines & Points", "Draws thin trail and spark effects.", kTabGx,
      &GfxConfig::lines_points, 0, 1, 1, kOnOff, nullptr},
-    {"mipmaps", "Mipmaps", "Game: mip levels stored with the textures. Generated: also for textures without.", kTabGx,
+    {"mipmaps", "Mipmaps", "Reduces shimmer on distant surfaces and textures.", kTabGx,
      &GfxConfig::mipmaps, 0, 2, 1, kMipmaps, nullptr},
-    {"indirect", "Indirect Textures", "Distortion of water, heat haze and glass.", kTabGx,
+    {"indirect", "Indirect Textures", "Draws heat haze, water, and glass distortion.", kTabGx,
      &GfxConfig::indirect, 0, 1, 1, kOnOff, nullptr},
-    {"cull", "Face Culling", "Experimental: hides the back faces of models.", kTabGx, &GfxConfig::cull,
+    {"cull", "Face Culling", "Hides the hidden back side of 3D objects.", kTabGx, &GfxConfig::cull,
      0, 2, 1, kCull, nullptr},
-    {"near_clip", "Near Plane", "Clip removes geometry in front of the camera's near plane, as the Wii does.", kTabGx,
+    {"near_clip", "Near Plane", "Chooses whether objects very close to the camera are cut off.", kTabGx,
      &GfxConfig::near_clip, 0, 1, 1, kNearClip, nullptr},
-    {"preset", "Graphics Preset", "Quickly switch between graphics presets (Default matches your base config).", kTabHd,
-     &GfxConfig::preset, 0, 5, 1, kPresets, nullptr},
-    {"efb_scale", "Internal Resolution", "Rendering resolution as a multiple of the Wii's 640x528.", kTabHd,
+    {"preset", "Graphics Preset", "Quickly switch between ready-made graphics profiles.", kTabHd,
+     &GfxConfig::preset, 0, kCustomPreset, 1, kPresets, nullptr},
+    {"efb_scale", "Internal Resolution", "Raises the game's rendering sharpness (higher looks clearer).", kTabHd,
      &GfxConfig::efb_scale, 1, 6, 1, nullptr, "%dx"},
-    {"aspect_ratio", "Aspect Ratio", "16:9 uses native Wii widescreen (restart after 4:3 <-> 16:9 for full 3D FOV).", kTabHd,
+    {"aspect_ratio", "Aspect Ratio", "Sets the screen shape (restart after switching 4:3 and 16:9).", kTabHd,
      &GfxConfig::aspect_ratio, 0, 2, 1, kAspect, nullptr},
-    {"fullscreen", "Display Mode", "Borderless fullscreen mode (shortcut: F11 or Alt+Enter).", kTabHd,
+    {"fullscreen", "Display Mode", "Switch between windowed and borderless fullscreen (F11 or Alt+Enter).", kTabHd,
      &GfxConfig::fullscreen, 0, 1, 1, kDisplayMode, nullptr},
-    {"vsync", "V-Sync", "Synchronize frame presentation with your monitor refresh rate.", kTabHd,
+    {"vsync", "V-Sync", "Prevents screen tearing by syncing with your monitor.", kTabHd,
      &GfxConfig::vsync, 0, 1, 1, kOnOff, nullptr},
-    {"show_fps", "FPS Counter (OSD)", "Shows an on-screen FPS and frametime counter.", kTabHd,
+    {"show_fps", "FPS Counter (OSD)", "Shows the frame rate counter in a corner of the screen.", kTabHd,
      &GfxConfig::show_fps, 0, 2, 1, kShowFps, nullptr},
-    {"msaa", "MSAA", "Multisample anti-aliasing of the rendered geometry.", kTabHd, &GfxConfig::msaa, 0, 3, 1, kMsaa,
+    {"msaa", "MSAA", "Smooths jagged edges on 3D characters and objects.", kTabHd, &GfxConfig::msaa, 0, 3, 1, kMsaa,
      nullptr},
-    {"anisotropy", "Anisotropic Filtering", "Sharper textures at grazing angles.", kTabHd, &GfxConfig::anisotropy, 0, 4,
+    {"anisotropy", "Anisotropic Filtering", "Keeps roads and floors sharp when viewed at an angle.", kTabHd, &GfxConfig::anisotropy, 0, 4,
      1, kAniso, nullptr},
-    {"fxaa", "FXAA", "Fast anti-aliasing applied to the final image.", kTabHd, &GfxConfig::fxaa, 0, 1, 1, kOnOff,
+    {"fxaa", "FXAA", "Quickly smooths jagged edges across the whole image.", kTabHd, &GfxConfig::fxaa, 0, 1, 1, kOnOff,
      nullptr},
-    {"upscaler", "Spatial Upscaler", "Edge-adaptive spatial upscaling from EFB to window resolution.", kTabHd,
+    {"upscaler", "Spatial Upscaler", "Boosts clarity when enlarging the image to fit your screen.", kTabHd,
      &GfxConfig::upscaler, 0, 1, 1, kUpscaler, nullptr},
-    {"aa_mode", "Anti-Aliasing", "Post-process anti-aliasing (FXAA, SMAA, TAA temporal, or TAA + SMAA).", kTabHd,
+    {"aa_mode", "Anti-Aliasing", "Choose how strongly jagged edges are smoothed across the screen.", kTabHd,
      &GfxConfig::aa_mode, 0, 4, 1, kAaMode, nullptr},
-    {"frame_gen", "Frame Generation", "GPU Optical Flow frame interpolation (60 FPS -> 120 FPS output).", kTabHd,
+    {"frame_gen", "Frame Generation", "Creates extra frames to double motion smoothness up to 120 FPS.", kTabHd,
      &GfxConfig::frame_gen, 0, 1, 1, kFrameGen, nullptr},
-    {"low_latency", "Low Latency Mode", "Strict GPU fence frame pacing to minimize input lag.", kTabHd,
+    {"low_latency", "Low Latency Mode", "Makes controller and keyboard inputs respond faster.", kTabHd,
      &GfxConfig::low_latency, 0, 1, 1, kOnOff, nullptr},
-    {"drs", "Dynamic Resolution", "Automatically adjusts internal resolution to maintain 60 FPS.", kTabHd,
+    {"drs", "Dynamic Resolution", "Lowers resolution during heavy scenes to keep 60 FPS steady.", kTabHd,
      &GfxConfig::drs, 0, 1, 1, kOnOff, nullptr},
-    {"hud_separate", "Separate 2D HUD", "Keeps the 2D HUD/UI razor-sharp by excluding it from 3D post-effects.", kTabHd,
+    {"hud_separate", "Separate 2D HUD", "Keeps menus and score displays unaffected by blur and glow.", kTabHd,
      &GfxConfig::hud_separate, 0, 1, 1, kOnOff, nullptr},
-    {"bump_mapping", "Procedural Bump Map", "Generates micro-normal surface relief on world textures.", kTabHd,
+    {"bump_mapping", "Procedural Bump Map", "Adds fine surface depth and texture detail to walls and ground.", kTabHd,
      &GfxConfig::bump_mapping, 0, 1, 1, kOnOff, nullptr},
-    {"bump_strength", "Bump Map Strength", "Intensity of procedural surface relief.", kTabHd,
+    {"bump_strength", "Bump Map Strength", "Controls how strong the surface depth effect looks.", kTabHd,
      &GfxConfig::bump_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"ui_upscale", "UI Texture Upscaling", "Edge-directed Super-xBR 2x/4x upscaling for crisp 2D UI and fonts.",
+    {"ui_upscale", "UI Texture Upscaling", "Sharpens and smooths 2D menus, icons, and text.",
      kTabHd, &GfxConfig::ui_upscale, 0, 2, 1, kUiUpscale, nullptr},
-    {"hd_textures", "HD Texture Pack", "Replaces game textures by textures/<hash>.png when present.", kTabHd,
+    {"tex_filter_3d", "3D Texture Filter", "HD Catmull-Rom sharpens close 3D textures; Fast Bilinear boosts FPS on weaker GPUs.",
+     kTabHd, &GfxConfig::tex_filter_3d, 0, 1, 1, kTexFilter3d, nullptr},
+    {"hd_textures", "HD Texture Pack", "Uses custom high-resolution textures when available.", kTabHd,
      &GfxConfig::hd_textures, 0, 1, 1, kOnOff, nullptr},
-    {"dump_textures", "Dump Textures", "Writes every new game texture to textures/dump/ (to make packs).",
+    {"dump_textures", "Dump Textures", "Saves game textures to disk for creating custom texture packs.",
      kTabHd, &GfxConfig::dump_textures, 0, 1, 1, kOnOff, nullptr},
-    {"sharpness", "Sharpness (CAS)", "Contrast-adaptive sharpening (AMD FidelityFX CAS) for crisp UI and textures.",
+    {"sharpness", "Sharpness (CAS)", "Makes textures and edges look crisper without adding grain.",
      kTabPost, &GfxConfig::sharpness, 0, 100, 10, nullptr, "%d%%"},
-    {"hdr_pipeline", "HDR Pipeline", "16-bit floating-point post-processing buffer for rich highlights.", kTabPost,
+    {"hdr_pipeline", "HDR Pipeline", "Allows brighter sunlight and richer light transitions.", kTabPost,
      &GfxConfig::hdr_pipeline, 0, 1, 1, kOnOff, nullptr},
-    {"auto_exposure", "Auto-Exposure", "Adapts brightness dynamically to dark and bright scenes.", kTabPost,
+    {"auto_exposure", "Auto-Exposure", "Adjusts brightness automatically between dark and sunny areas.", kTabPost,
      &GfxConfig::auto_exposure, 0, 1, 1, kOnOff, nullptr},
-    {"bloom", "Bloom", "Glow around bright areas.", kTabPost, &GfxConfig::bloom, 0, 1, 1, kOnOff, nullptr},
-    {"bloom_strength", "Bloom Strength", "Intensity of the glow.", kTabPost, &GfxConfig::bloom_strength, 0, 200, 10,
+    {"bloom", "Bloom", "Adds a soft glow around bright lights and sunlight.", kTabPost, &GfxConfig::bloom, 0, 1, 1, kOnOff, nullptr},
+    {"bloom_strength", "Bloom Strength", "Controls how bright the light glow appears.", kTabPost, &GfxConfig::bloom_strength, 0, 200, 10,
      nullptr, "%d%%"},
-    {"bloom_threshold", "Bloom Threshold", "Brightness from which an area glows.", kTabPost,
+    {"bloom_threshold", "Bloom Threshold", "Sets how bright an object must be before it starts to glow.", kTabPost,
      &GfxConfig::bloom_threshold, 0, 100, 5, nullptr, "%d%%"},
-    {"ssao", "Ambient Occlusion", "Soft shadows in creases and contact areas.", kTabPost,
+    {"ssao", "Ambient Occlusion", "Adds soft shading in corners and where objects touch.", kTabPost,
      &GfxConfig::ssao, 0, 1, 1, kOnOff, nullptr},
-    {"ssao_strength", "Ambient Occlusion Strength", "Darkness of the ambient occlusion.", kTabPost,
+    {"ssao_strength", "Ambient Occlusion Strength", "Controls how dark the corner shadows appear.", kTabPost,
      &GfxConfig::ssao_strength, 0, 200, 10, nullptr, "%d%%"},
-    {"contact_shadows", "Contact Shadows", "Directional GTAO contact shadows grounding characters and objects.", kTabPost,
+    {"contact_shadows", "Contact Shadows", "Adds extra grounding shadows right under characters and props.", kTabPost,
      &GfxConfig::contact_shadows, 0, 1, 1, kOnOff, nullptr},
-    {"ssgi", "Global Illumination (SSGI)", "Hedgehog Engine style colored light bounce across nearby surfaces.", kTabPost,
+    {"ssgi", "Global Illumination (SSGI)", "Bounces colored light from bright surfaces onto nearby objects.", kTabPost,
      &GfxConfig::ssgi, 0, 1, 1, kOnOff, nullptr},
-    {"ssgi_strength", "SSGI Strength", "Intensity of indirect colored light bounce.", kTabPost,
+    {"ssgi_strength", "SSGI Strength", "Controls how strong the bounced colored light looks.", kTabPost,
      &GfxConfig::ssgi_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"rim_light", "Rim Lighting & Fresnel", "Hedgehog Engine edge rim light and specular highlights.", kTabPost,
+    {"rim_light", "Rim Lighting & Fresnel", "Adds a crisp light outline on edges facing away from the camera.", kTabPost,
      &GfxConfig::rim_light, 0, 1, 1, kOnOff, nullptr},
-    {"rim_light_strength", "Rim Light Strength", "Intensity of character and world rim lighting.", kTabPost,
+    {"rim_light_strength", "Rim Light Strength", "Controls how bright the edge highlight appears.", kTabPost,
      &GfxConfig::rim_light_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"motion_blur", "Motion Blur", "Directional velocity blur driven by GPU optical flow.", kTabPost,
+    {"motion_blur", "Motion Blur", "Smoothly blurs fast movement for a greater sense of speed.", kTabPost,
      &GfxConfig::motion_blur, 0, 1, 1, kOnOff, nullptr},
-    {"motion_blur_strength", "Motion Blur Strength", "Intensity of the motion blur.", kTabPost,
+    {"motion_blur_strength", "Motion Blur Strength", "Controls the amount of blur during fast movement.", kTabPost,
      &GfxConfig::motion_blur_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"dof", "Depth of Field", "Bokeh background blur for cutscenes and Photo Mode.", kTabPost,
+    {"dof", "Depth of Field", "Gently blurs distant backgrounds for a cinematic camera look.", kTabPost,
      &GfxConfig::dof, 0, 1, 1, kOnOff, nullptr},
-    {"dof_focus", "DoF Focus Distance", "Focus distance for Depth of Field.", kTabPost,
+    {"dof_focus", "DoF Focus Distance", "Sets how far from the camera the image stays in sharp focus.", kTabPost,
      &GfxConfig::dof_focus, 1, 100, 5, nullptr, "%d"},
-    {"dof_strength", "DoF Strength", "Blur strength outside the focus plane.", kTabPost,
+    {"dof_strength", "DoF Strength", "Controls how strongly the out-of-focus background is blurred.", kTabPost,
      &GfxConfig::dof_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"god_rays", "God Rays", "Volumetric sun light shafts in outdoor stages.", kTabPost,
+    {"god_rays", "God Rays", "Draws visible beams of sunlight shining through the sky.", kTabPost,
      &GfxConfig::god_rays, 0, 1, 1, kOnOff, nullptr},
-    {"god_rays_strength", "God Rays Strength", "Intensity of volumetric light shafts.", kTabPost,
+    {"god_rays_strength", "God Rays Strength", "Controls how bright the sunlight beams appear.", kTabPost,
      &GfxConfig::god_rays_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"ssr", "Screen-Space Reflections", "Real-time reflections on water and glossy floors.", kTabPost,
+    {"ssr", "Screen-Space Reflections", "Shows real-time reflections on water and shiny floors.", kTabPost,
      &GfxConfig::ssr, 0, 1, 1, kOnOff, nullptr},
-    {"ssr_strength", "SSR Strength", "Intensity of screen-space reflections.", kTabPost,
+    {"ssr_strength", "SSR Strength", "Controls how clearly reflections appear on shiny surfaces.", kTabPost,
      &GfxConfig::ssr_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"hd_water", "HD Water & Caustics", "Animated water ripples, caustics, and sun glints over reflections.", kTabPost,
+    {"hd_water", "HD Water & Caustics", "Adds moving ripples and shimmering light patterns on water.", kTabPost,
      &GfxConfig::hd_water, 0, 1, 1, kOnOff, nullptr},
-    {"hd_grade", "HD Color Grading", "Unleashed HD (Xbox 360/PS3) color palette: Day Vibrant, Night, or Auto.", kTabPost,
+    {"hd_grade", "HD Color Grading", "Applies vibrant daytime or moody nighttime color tones.", kTabPost,
      &GfxConfig::hd_grade, 0, 3, 1, kHdGrade, nullptr},
-    {"atmos_fog", "Atmospheric Fog", "Soft sun-tinted atmospheric distance scattering.", kTabPost,
+    {"atmos_fog", "Atmospheric Fog", "Adds soft sun-tinted haze in the far distance.", kTabPost,
      &GfxConfig::atmos_fog, 0, 1, 1, kOnOff, nullptr},
-    {"atmos_fog_strength", "Atmospheric Fog Strength", "Density of atmospheric distance scattering.", kTabPost,
+    {"atmos_fog_strength", "Atmospheric Fog Strength", "Controls how thick the distant atmospheric haze looks.", kTabPost,
      &GfxConfig::atmos_fog_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"lens_flare", "Anamorphic Lens Flare", "Horizontal cinema sun flare from bright highlights.", kTabPost,
+    {"lens_flare", "Anamorphic Lens Flare", "Adds cinema-style horizontal light streaks from bright glare.", kTabPost,
      &GfxConfig::lens_flare, 0, 1, 1, kOnOff, nullptr},
-    {"chroma_aberration", "Chromatic Aberration", "Subtle edge color fringing amplified during high-speed Boost.", kTabPost,
+    {"chroma_aberration", "Chromatic Aberration", "Adds subtle color fringes near screen edges during high speed.", kTabPost,
      &GfxConfig::chroma_aberration, 0, 1, 1, kOnOff, nullptr},
-    {"radial_blur", "Radial Blur", "Speed blur towards the edges of the screen.", kTabPost, &GfxConfig::radial_blur, 0,
+    {"radial_blur", "Radial Blur", "Adds outward speed blur around the edges of the screen.", kTabPost, &GfxConfig::radial_blur, 0,
      1, 1, kOnOff, nullptr},
-    {"radial_strength", "Radial Blur Strength", "Length of the speed blur.", kTabPost, &GfxConfig::radial_strength, 0,
+    {"radial_strength", "Radial Blur Strength", "Controls how far the edge speed blur stretches.", kTabPost, &GfxConfig::radial_strength, 0,
      100, 10, nullptr, "%d%%"},
-    {"tonemap", "Tone Mapping", "ACES filmic curve (more contrast, softer highlights).", kTabPost, &GfxConfig::tonemap,
+    {"tonemap", "Tone Mapping", "Balances bright highlights and deep shadows for a filmic look.", kTabPost, &GfxConfig::tonemap,
      0, 1, 1, kTonemap, nullptr},
-    {"exposure", "Exposure", "Brightness before tone mapping.", kTabPost, &GfxConfig::exposure, 50, 200, 5, nullptr,
+    {"exposure", "Exposure", "Adjusts the overall scene brightness.", kTabPost, &GfxConfig::exposure, 50, 200, 5, nullptr,
      "%d%%"},
-    {"gamma", "Gamma", "Display gamma (100% = unchanged, higher = brighter).", kTabPost, &GfxConfig::gamma,
+    {"gamma", "Gamma", "Adjusts mid-tone brightness (higher values look brighter).", kTabPost, &GfxConfig::gamma,
      50, 200, 5, nullptr, "%d%%"},
-    {"saturation", "Saturation", "Color saturation.", kTabPost, &GfxConfig::saturation, 0, 200, 10, nullptr, "%d%%"},
-    {"werehog_battle_music", "Werehog Battle Music", "Disable to keep the Night stage music during Werehog fights.", kTabGameplay,
+    {"saturation", "Saturation", "Adjusts how vivid or muted the colors appear.", kTabPost, &GfxConfig::saturation, 0, 200, 10, nullptr, "%d%%"},
+    {"werehog_battle_music", "Werehog Battle Music", "Turn off to keep the Night stage music during Werehog fights.", kTabGameplay,
      &GfxConfig::werehog_battle_music, 0, 1, 1, kOnOff, nullptr},
-    {"skip_cutscenes", "Skip Cutscenes", "Always Allow lets you skip pre-rendered cutscenes anytime with Start, Enter or Space.", kTabGameplay,
+    {"skip_cutscenes", "Skip Cutscenes", "Always Allow lets you skip cutscenes anytime with Start, Enter, or Space.", kTabGameplay,
      &GfxConfig::skip_cutscenes, 0, 2, 1, kSkipCutscenes, nullptr},
-    {"controller_icons", "Controller Icons", "Choose button prompts and controller icons (Auto, Xbox, or PlayStation).", kTabGameplay,
+    {"controller_icons", "Controller Icons", "Choose which button icons to show: Auto, Xbox, or PlayStation.", kTabGameplay,
      &GfxConfig::controller_icons, 0, 2, 1, kControllerIcons, nullptr},
-    {"rumble_strength", "Rumble Strength", "Controller vibration intensity.", kTabGameplay,
+    {"rumble_strength", "Rumble Strength", "Adjusts controller vibration strength.", kTabGameplay,
      &GfxConfig::rumble_strength, 0, 100, 10, nullptr, "%d%%"},
-    {"vol_master", "Master Volume", "Overall game audio volume.", kTabGameplay,
+    {"vol_master", "Master Volume", "Adjusts the overall game volume.", kTabGameplay,
      &GfxConfig::vol_master, 0, 100, 5, nullptr, "%d%%"},
-    {"vol_music", "Music Volume", "Background music volume.", kTabGameplay,
+    {"vol_music", "Music Volume", "Adjusts the background music volume.", kTabGameplay,
      &GfxConfig::vol_music, 0, 100, 5, nullptr, "%d%%"},
-    {"vol_sfx", "SFX & Voice Volume", "Sound effects and character voices volume.", kTabGameplay,
+    {"vol_sfx", "SFX & Voice Volume", "Adjusts sound effects and character voices volume.", kTabGameplay,
      &GfxConfig::vol_sfx, 0, 100, 5, nullptr, "%d%%"},
-    {"discord_rpc", "Discord Rich Presence", "Show current stage and form on Discord.", kTabGameplay,
+    {"discord_rpc", "Discord Rich Presence", "Shows your current stage and form on Discord.", kTabGameplay,
      &GfxConfig::discord_rpc, 0, 1, 1, kOnOff, nullptr},
 };
 
@@ -177,7 +182,22 @@ GfxConfig g_cfg;   // current values (env overrides included)
 GfxConfig g_file;  // values written to the file (env overrides excluded)
 bool g_locked[128] = {};
 std::atomic<uint64_t> g_version{1};
+std::atomic<int> g_vol_master{100};
+std::atomic<int> g_vol_music{100};
+std::atomic<int> g_vol_sfx{100};
 std::once_flag g_loaded;
+
+void sync_audio_atomics_locked() {
+    g_vol_master.store(std::clamp(g_cfg.vol_master, 0, 100), std::memory_order_relaxed);
+    g_vol_music.store(std::clamp(g_cfg.vol_music, 0, 100), std::memory_order_relaxed);
+    g_vol_sfx.store(std::clamp(g_cfg.vol_sfx, 0, 100), std::memory_order_relaxed);
+}
+
+bool is_field_locked(int GfxConfig::*field) {
+    for (size_t i = 0; i < kOptions.size(); ++i)
+        if (kOptions[i].field == field) return g_locked[i];
+    return false;
+}
 
 std::string env_name(const OptionDesc& o) {
     std::string n = "SWA_";
@@ -221,6 +241,7 @@ void load() {
         }
     }
     if (std::getenv("SWA_CULL_FLIP") && g_cfg.cull == 1) g_cfg.cull = 2;  // legacy SWA_CULL_FLIP
+    sync_audio_atomics_locked();
     std::cout << "[Gfx] settings loaded from " << kPath << " (Graphics Settings menu: F1 or L3+R3)\n";
 }
 
@@ -243,6 +264,21 @@ GfxConfig get() {
     return g_cfg;
 }
 
+int vol_master_atomic() {
+    ensure_loaded();
+    return g_vol_master.load(std::memory_order_relaxed);
+}
+
+int vol_music_atomic() {
+    ensure_loaded();
+    return g_vol_music.load(std::memory_order_relaxed);
+}
+
+int vol_sfx_atomic() {
+    ensure_loaded();
+    return g_vol_sfx.load(std::memory_order_relaxed);
+}
+
 uint64_t version() {
     ensure_loaded();
     return g_version.load(std::memory_order_acquire);
@@ -255,35 +291,65 @@ bool locked(const OptionDesc& o) {
 }
 
 void apply_preset(GfxConfig& c, int p) {
-    if (p < 0 || p > 4) return;
-    // Start from Default (HD) graphics values while preserving user display & gameplay/audio preferences
-    const GfxConfig def;
-    const int keep_aspect = c.aspect_ratio;
-    const int keep_fs = c.fullscreen;
-    const int keep_vsync = c.vsync;
-    const int keep_fps = c.show_fps;
-    const int keep_wbm = c.werehog_battle_music;
-    const int keep_skip = c.skip_cutscenes;
-    const int keep_pad = c.controller_icons;
-    const int keep_rumble = c.rumble_strength;
-    const int keep_vm = c.vol_master;
-    const int keep_vmu = c.vol_music;
-    const int keep_vs = c.vol_sfx;
-    const int keep_rpc = c.discord_rpc;
-    c = def;
-    c.aspect_ratio = keep_aspect;
-    c.fullscreen = keep_fs;
-    c.vsync = keep_vsync;
-    c.show_fps = keep_fps;
-    c.werehog_battle_music = keep_wbm;
-    c.skip_cutscenes = keep_skip;
-    c.controller_icons = keep_pad;
-    c.rumble_strength = keep_rumble;
-    c.vol_master = keep_vm;
-    c.vol_music = keep_vmu;
-    c.vol_sfx = keep_vs;
-    c.discord_rpc = keep_rpc;
+    if (p < 0 || p >= kCustomPreset) return;
+    // Start from Preset 0 (Default (HD)) graphics values while preserving user display & gameplay/audio preferences
+    c.fog = 1;
+    c.lines_points = 1;
+    c.mipmaps = 2;
+    c.cull = 0;
+    c.near_clip = 0;
+    c.indirect = 1;
     c.preset = p;
+    c.efb_scale = 3;
+    c.msaa = 2;
+    c.anisotropy = 4;
+    c.fxaa = 0;
+    c.upscaler = 0;
+    c.aa_mode = 2;
+    c.frame_gen = 0;
+    c.low_latency = 1;
+    c.drs = 0;
+    c.hud_separate = 0;
+    c.bump_mapping = 0;
+    c.bump_strength = 40;
+    c.ui_upscale = 1;
+    c.tex_filter_3d = 1;
+    c.hd_textures = 1;
+    c.dump_textures = 0;
+    c.hdr_pipeline = 0;
+    c.auto_exposure = 0;
+    c.sharpness = 20;
+    c.bloom = 0;
+    c.bloom_strength = 60;
+    c.bloom_threshold = 70;
+    c.ssao = 1;
+    c.ssao_strength = 60;
+    c.contact_shadows = 0;
+    c.ssgi = 0;
+    c.ssgi_strength = 60;
+    c.rim_light = 0;
+    c.rim_light_strength = 50;
+    c.motion_blur = 0;
+    c.motion_blur_strength = 50;
+    c.dof = 0;
+    c.dof_focus = 35;
+    c.dof_strength = 50;
+    c.god_rays = 0;
+    c.god_rays_strength = 50;
+    c.ssr = 0;
+    c.ssr_strength = 50;
+    c.hd_water = 0;
+    c.hd_grade = 0;
+    c.atmos_fog = 0;
+    c.atmos_fog_strength = 40;
+    c.lens_flare = 0;
+    c.chroma_aberration = 0;
+    c.radial_blur = 0;
+    c.radial_strength = 50;
+    c.tonemap = 0;
+    c.exposure = 100;
+    c.gamma = 100;
+    c.saturation = 100;
     if (p == 1) {  // Performance
         c.efb_scale = 2;
         c.msaa = 0;
@@ -293,6 +359,8 @@ void apply_preset(GfxConfig& c, int p) {
         c.frame_gen = 0;
         c.drs = 1;
         c.bump_mapping = 0;
+        c.ui_upscale = 0;
+        c.tex_filter_3d = 0;
         c.hdr_pipeline = 0;
         c.auto_exposure = 0;
         c.ssao = 0;
@@ -307,45 +375,50 @@ void apply_preset(GfxConfig& c, int p) {
         c.upscaler = 0;
         c.aa_mode = 2;
         c.fxaa = 0;
-        c.frame_gen = 1;
-        c.bump_mapping = 1;
-        c.bump_strength = 60;
+        c.frame_gen = 0;
+        c.ui_upscale = 1;
+        c.bump_mapping = 0;
         c.hdr_pipeline = 1;
-        c.auto_exposure = 1;
+        c.auto_exposure = 0;
         c.ssao = 1;
         c.contact_shadows = 0;
         c.ssgi = 1;
-        c.ssgi_strength = 45;
+        c.ssgi_strength = 35;
         c.rim_light = 1;
         c.motion_blur = 0;
-        c.sharpness = 60;
+        c.sharpness = 25;
     } else if (p == 3) {  // Ultra HD
         c.efb_scale = 4;
         c.msaa = 3;
         c.aa_mode = 4;
         c.fxaa = 0;
-        c.frame_gen = 1;
+        c.frame_gen = 0;
+        c.ui_upscale = 2;
         c.bump_mapping = 1;
-        c.bump_strength = 100;
+        c.bump_strength = 60;
         c.hdr_pipeline = 1;
-        c.auto_exposure = 1;
+        c.auto_exposure = 0;
         c.bloom = 1;
+        c.bloom_strength = 35;
+        c.bloom_threshold = 82;
         c.ssao = 1;
         c.contact_shadows = 1;
         c.ssgi = 1;
-        c.ssgi_strength = 75;
+        c.ssgi_strength = 40;
         c.rim_light = 1;
-        c.rim_light_strength = 60;
+        c.rim_light_strength = 35;
         c.motion_blur = 1;
         c.god_rays = 1;
-        c.ssr = 1;
-        c.hd_water = 1;
+        c.god_rays_strength = 30;
+        c.ssr = 0;
+        c.hd_water = 0;
         c.hd_grade = 3;
         c.atmos_fog = 1;
-        c.lens_flare = 1;
-        c.chroma_aberration = 1;
-        c.sharpness = 80;
-    } else if (p == 4) {  // Wii Native
+        c.lens_flare = 0;
+        c.chroma_aberration = 0;
+        c.sharpness = 35;
+    } else if (p == 4) {  // Original (SD)
+        c.fog = 2;
         c.mipmaps = 1;
         c.efb_scale = 1;
         c.msaa = 0;
@@ -358,6 +431,7 @@ void apply_preset(GfxConfig& c, int p) {
         c.drs = 0;
         c.bump_mapping = 0;
         c.ui_upscale = 0;
+        c.tex_filter_3d = 0;
         c.sharpness = 0;
         c.hdr_pipeline = 0;
         c.auto_exposure = 0;
@@ -368,6 +442,157 @@ void apply_preset(GfxConfig& c, int p) {
         c.rim_light = 0;
         c.motion_blur = 0;
         c.tonemap = 0;
+    } else if (p == 5) {  // Unleashed Best (clean, crisp, faithful to original)
+        c.efb_scale = 3;
+        c.msaa = 2;
+        c.anisotropy = 4;
+        c.upscaler = 0;
+        c.aa_mode = 2;  // SMAA
+        c.fxaa = 0;
+        c.frame_gen = 0;
+        c.low_latency = 1;
+        c.drs = 0;
+        c.hud_separate = 0;
+        c.bump_mapping = 0;
+        c.ui_upscale = 1;
+        c.hd_textures = 1;
+        c.sharpness = 20;
+        c.hdr_pipeline = 0;
+        c.auto_exposure = 0;
+        c.bloom = 0;
+        c.ssao = 1;
+        c.ssao_strength = 60;
+        c.contact_shadows = 0;
+        c.ssgi = 0;
+        c.rim_light = 0;
+        c.motion_blur = 0;
+        c.dof = 0;
+        c.god_rays = 0;
+        c.ssr = 0;
+        c.hd_water = 0;
+        c.hd_grade = 0;
+        c.atmos_fog = 0;
+        c.lens_flare = 0;
+        c.chroma_aberration = 0;
+        c.radial_blur = 0;
+        c.tonemap = 0;
+        c.exposure = 100;
+        c.gamma = 100;
+        c.saturation = 100;
+    } else if (p == 6) {  // Unleashed Next-Gen
+        c.fog = 1;
+        c.lines_points = 1;
+        c.mipmaps = 2;
+        c.indirect = 1;
+        c.cull = 0;
+        c.near_clip = 0;
+        c.efb_scale = 3;
+        c.msaa = 2;
+        c.anisotropy = 4;
+        c.fxaa = 0;
+        c.upscaler = 0;
+        c.aa_mode = 2;
+        c.frame_gen = 1;
+        c.low_latency = 1;
+        c.drs = 0;
+        c.hud_separate = 1;
+        c.bump_mapping = 0;
+        c.bump_strength = 40;
+        c.ui_upscale = 2;
+        c.tex_filter_3d = 1;
+        c.hd_textures = 1;
+        c.dump_textures = 0;
+        c.sharpness = 35;
+        c.hdr_pipeline = 0;
+        c.auto_exposure = 0;
+        c.bloom = 0;
+        c.bloom_strength = 60;
+        c.bloom_threshold = 70;
+        c.ssao = 1;
+        c.ssao_strength = 60;
+        c.contact_shadows = 0;
+        c.ssgi = 0;
+        c.ssgi_strength = 60;
+        c.rim_light = 0;
+        c.rim_light_strength = 50;
+        c.motion_blur = 0;
+        c.motion_blur_strength = 50;
+        c.dof = 0;
+        c.dof_focus = 35;
+        c.dof_strength = 50;
+        c.god_rays = 0;
+        c.god_rays_strength = 50;
+        c.ssr = 0;
+        c.ssr_strength = 50;
+        c.hd_water = 0;
+        c.hd_grade = 0;
+        c.atmos_fog = 0;
+        c.atmos_fog_strength = 40;
+        c.lens_flare = 0;
+        c.chroma_aberration = 0;
+        c.radial_blur = 0;
+        c.radial_strength = 50;
+        c.tonemap = 0;
+        c.exposure = 100;
+        c.gamma = 100;
+        c.saturation = 100;
+    } else if (p == 7) {  // Unleashed Modern PC
+        c.fog = 1;
+        c.lines_points = 1;
+        c.mipmaps = 2;
+        c.indirect = 1;
+        c.cull = 0;
+        c.near_clip = 0;
+        c.efb_scale = 3;
+        c.msaa = 3;
+        c.anisotropy = 4;
+        c.fxaa = 0;
+        c.upscaler = 1;
+        c.aa_mode = 4;
+        c.frame_gen = 1;
+        c.low_latency = 1;
+        c.drs = 0;
+        c.hud_separate = 1;
+        c.bump_mapping = 1;
+        c.bump_strength = 45;
+        c.ui_upscale = 2;
+        c.tex_filter_3d = 1;
+        c.hd_textures = 1;
+        c.dump_textures = 0;
+        c.sharpness = 25;
+        c.hdr_pipeline = 1;
+        c.auto_exposure = 1;
+        c.bloom = 1;
+        c.bloom_strength = 35;
+        c.bloom_threshold = 82;
+        c.ssao = 1;
+        c.ssao_strength = 55;
+        c.contact_shadows = 1;
+        c.ssgi = 1;
+        c.ssgi_strength = 40;
+        c.rim_light = 1;
+        c.rim_light_strength = 35;
+        c.motion_blur = 0;
+        c.motion_blur_strength = 50;
+        c.dof = 0;
+        c.dof_focus = 35;
+        c.dof_strength = 50;
+        c.god_rays = 1;
+        c.god_rays_strength = 35;
+        c.ssr = 1;
+        c.ssr_strength = 40;
+        c.hd_water = 1;
+        c.hd_grade = 3;
+        c.atmos_fog = 1;
+        c.atmos_fog_strength = 30;
+        c.lens_flare = 0;
+        c.chroma_aberration = 0;
+        c.radial_blur = 0;
+        c.radial_strength = 50;
+        c.tonemap = 1;
+        c.exposure = 100;
+        c.gamma = 100;
+        c.saturation = 100;
     }
 }
 
@@ -378,7 +603,7 @@ void set(const OptionDesc& o, int value) {
     value = clamp_value(o, value);
     if (g_cfg.*o.field == value) return;
     if (o.field == &GfxConfig::preset) {
-        if (value >= 0 && value <= 4) {
+        if (value >= 0 && value < kCustomPreset) {
             apply_preset(g_file, value);
             GfxConfig next = g_file;
             for (size_t i = 0; i < kOptions.size(); ++i)
@@ -391,11 +616,21 @@ void set(const OptionDesc& o, int value) {
     } else {
         g_cfg.*o.field = value;
         g_file.*o.field = value;
+        if (o.field == &GfxConfig::fxaa) {
+            if (g_file.aa_mode <= 1) g_file.aa_mode = value;
+            if (!is_field_locked(&GfxConfig::aa_mode) && g_cfg.aa_mode <= 1) g_cfg.aa_mode = value;
+        } else if (o.field == &GfxConfig::aa_mode) {
+            if (value == 0 || value == 1) {
+                g_file.fxaa = value;
+                if (!is_field_locked(&GfxConfig::fxaa)) g_cfg.fxaa = value;
+            }
+        }
         if (o.tab == kTabGx || o.tab == kTabHd || o.tab == kTabPost) {
-            g_cfg.preset = 5;
-            g_file.preset = 5;
+            g_cfg.preset = kCustomPreset;
+            g_file.preset = kCustomPreset;
         }
     }
+    sync_audio_atomics_locked();
     save_locked();
     g_version.fetch_add(1, std::memory_order_release);
 }
@@ -409,6 +644,7 @@ void reset_defaults() {
         g_file.*o.field = def.*o.field;
         if (!g_locked[i]) g_cfg.*o.field = def.*o.field;
     }
+    sync_audio_atomics_locked();
     save_locked();
     g_version.fetch_add(1, std::memory_order_release);
 }

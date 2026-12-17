@@ -17,8 +17,8 @@ struct GameImage {
     std::vector<uint8_t> rgba;  // w * h * 4, top row first
 };
 
-/// Decodes texture `name` (e.g. "ui_option_key.gvr") from the archive `onz_path` (relative to files/, e.g.
-/// "one_wii/option/ui_option_wii.onz": LZ11-compressed "one" archive of GVR textures). False if unavailable.
+/// Decodes texture `name` from the archive `onz_path` (relative to files/, LZ11-compressed "one" archive of GVR
+/// textures). False if unavailable.
 bool load_game_image(const char* onz_path, const char* name, GameImage& out);
 
 }  // namespace swa::ui

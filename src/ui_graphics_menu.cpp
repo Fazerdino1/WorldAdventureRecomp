@@ -174,13 +174,17 @@ struct Glyph {
     float u0, v0, u1, v1;
     int w, h, bx, by, adv;
 };
+struct FontAtlas {
+    std::unordered_map<uint32_t, Glyph> glyphs;
+    GLuint tex = 0;
+};
 struct Font {
     Font(const char* e, const char* p) : env(e), pattern(p) {}
     const char* env;      // variable naming a font file
     const char* pattern;  // fontconfig pattern otherwise
-    std::unordered_map<uint32_t, Glyph> glyphs;
-    GLuint tex = 0;
-    int px = 0;  // pixel size the atlas was built at
+    std::unordered_map<int, FontAtlas> atlases;
+    FontAtlas* cur = nullptr;
+    int px = 0;  // active atlas pixel size
     bool failed = false;
 };
 // The game's sub-window titles and help words: a plain rounded sans
@@ -227,16 +231,40 @@ FontFile find_font(const Font& f) {
     return {};
 }
 
+FontFile find_cjk_font() {
+    if (const char* e = std::getenv("SWA_UI_CJK_FONT")) return {e, 0};
+    FontFile m = match_font("Noto Sans CJK JP:bold");
+    if (!m.path.empty()) return m;
+    struct Candidate {
+        const char* path;
+        long index;
+    };
+    for (const Candidate& c : {
+             Candidate{"/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc", 393216},
+             Candidate{"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0},
+             Candidate{"/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 0},
+             Candidate{"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0},
+         }) {
+        if (FILE* t = std::fopen(c.path, "rb")) {
+            std::fclose(t);
+            return {c.path, c.index};
+        }
+    }
+    return {};
+}
+
 // Arrows and markers drawn as text
 constexpr uint32_t kArrowL = 0x25C0, kArrowR = 0x25B6, kArrowU = 0x25B2, kArrowD = 0x25BC;
 
 bool build_font(Font& f, int px) {
     if (f.failed) return false;
-    if (f.tex && f.px == px) return true;
-    static const FontFile cjk = [] {
-        if (const char* e = std::getenv("SWA_UI_CJK_FONT")) return FontFile{e, 0};
-        return match_font("Noto Sans CJK JP:bold");
-    }();
+    auto existing = f.atlases.find(px);
+    if (existing != f.atlases.end() && existing->second.tex) {
+        f.cur = &existing->second;
+        f.px = px;
+        return true;
+    }
+    static const FontFile cjk = find_cjk_font();
     const FontFile file = find_font(f);
     FT_Library lib;
     if (file.path.empty() || FT_Init_FreeType(&lib) != 0) {
@@ -256,7 +284,7 @@ bool build_font(Font& f, int px) {
         FT_Set_Pixel_Sizes(fallback, 0, FT_UInt(px));
 
     std::vector<uint32_t> cps = text_codepoints();
-    for (uint32_t c : {kArrowL, kArrowR, kArrowU, kArrowD}) cps.push_back(c);
+    for (uint32_t c : {kArrowL, kArrowR, kArrowU, kArrowD, uint32_t(0x00D7)}) cps.push_back(c);
     const int aw = 2048;
     int x = 1, y = 1, row_h = 0, ah = 1;
     struct Bitmap {
@@ -264,7 +292,8 @@ bool build_font(Font& f, int px) {
         int w, h, x, y;
     };
     std::vector<std::pair<uint32_t, Bitmap>> bitmaps;
-    f.glyphs.clear();
+    FontAtlas& atlas_obj = f.atlases[px];
+    atlas_obj.glyphs.clear();
     for (uint32_t c : cps) {
         FT_Face src = face;
         if (FT_Get_Char_Index(face, c) == 0) {
@@ -279,18 +308,18 @@ bool build_font(Font& f, int px) {
         g.bx = s->bitmap_left;
         g.by = s->bitmap_top;
         g.adv = int(s->advance.x >> 6);
-        if (x + g.w + 1 >= aw) {
+        if (x + g.w + 2 >= aw) {
             x = 1;
-            y += row_h + 1;
+            y += row_h + 2;
             row_h = 0;
         }
         Bitmap b{std::vector<uint8_t>(size_t(g.w) * g.h), g.w, g.h, x, y};
         for (int r = 0; r < g.h; ++r)
             std::memcpy(&b.px[size_t(r) * g.w], s->bitmap.buffer + r * s->bitmap.pitch, size_t(g.w));
-        x += g.w + 1;
+        x += g.w + 2;
         row_h = std::max(row_h, g.h);
-        ah = y + row_h + 1;
-        f.glyphs[c] = g;
+        ah = y + row_h + 2;
+        atlas_obj.glyphs[c] = g;
         bitmaps.emplace_back(c, std::move(b));
     }
     if (fallback) FT_Done_Face(fallback);
@@ -299,23 +328,23 @@ bool build_font(Font& f, int px) {
     std::vector<uint8_t> atlas(size_t(aw) * ah, 0);
     for (const auto& [c, b] : bitmaps) {
         for (int r = 0; r < b.h; ++r) std::memcpy(&atlas[size_t(b.y + r) * aw + b.x], &b.px[size_t(r) * b.w], size_t(b.w));
-        Glyph& g = f.glyphs[c];
+        Glyph& g = atlas_obj.glyphs[c];
         g.u0 = float(b.x) / aw;
         g.v0 = float(b.y) / ah;
         g.u1 = float(b.x + b.w) / aw;
         g.v1 = float(b.y + b.h) / ah;
     }
-    if (!f.tex) gl.GenTextures(1, &f.tex);
-    gl.BindTexture(GL_TEXTURE_2D, f.tex);
+    if (!atlas_obj.tex) gl.GenTextures(1, &atlas_obj.tex);
+    gl.BindTexture(GL_TEXTURE_2D, atlas_obj.tex);
     gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl.TexImage2D(GL_TEXTURE_2D, 0, GL_R8, aw, ah, 0, GL_RED, GL_UNSIGNED_BYTE, atlas.data());
     gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    gl.GenerateMipmap(GL_TEXTURE_2D);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    f.cur = &atlas_obj;
     f.px = px;
     return true;
 }
@@ -331,8 +360,9 @@ uint32_t next_cp(const char*& p) {
 }
 
 const Glyph* glyph(uint32_t c) {
-    const auto it = g_cur->glyphs.find(c);
-    return it == g_cur->glyphs.end() ? nullptr : &it->second;
+    if (!g_cur || !g_cur->cur) return nullptr;
+    const auto it = g_cur->cur->glyphs.find(c);
+    return it == g_cur->cur->glyphs.end() ? nullptr : &it->second;
 }
 
 bool has_glyph(uint32_t c) { return glyph(c) != nullptr; }
@@ -347,7 +377,7 @@ float text_width(const std::string& s, float size, float stretch = 1.0f) {
 }
 
 // Text with its baseline at y, colored top -> mid -> bottom over the cap height (mid at its middle);
-// stretch widens the glyphs.
+// stretch widens the glyphs, with pixel-snapped glyph origins for crisp edges.
 void text_grad3(float x, float y, const std::string& s, float size, Rgba top, Rgba mid, Rgba bottom,
                 float stretch = 1.0f) {
     if (!g_cur->px) return;
@@ -368,8 +398,10 @@ void text_grad3(float x, float y, const std::string& s, float size, Rgba top, Rg
         const Glyph* g = glyph(next_cp(p));
         if (!g) continue;
         if (g->w > 0 && g->h > 0) {
-            const float x0 = x + float(g->bx) * k * stretch, y0 = y - float(g->by) * k;
-            const float x1 = x0 + float(g->w) * k * stretch, y1 = y0 + float(g->h) * k;
+            const float x0 = std::floor(x + float(g->bx) * k * stretch + 0.5f);
+            const float y0 = std::floor(y - float(g->by) * k + 0.5f);
+            const float x1 = x0 + float(g->w) * k * stretch;
+            const float y1 = y0 + float(g->h) * k;
             if (y0 < ym && y1 > ym) {  // split at the middle stop
                 const float vm = g->v0 + (g->v1 - g->v0) * (ym - y0) / (y1 - y0);
                 quad(x0, y0, x1, ym, g->u0, g->v0, g->u1, vm);
@@ -386,23 +418,20 @@ void text(float x, float y, const std::string& s, float size, Rgba col, float st
     text_grad3(x, y, s, size, col, col, col, stretch);
 }
 
-// Chrome label with a dark outline, like the game's button and row texts (outline: 12 offset copies)
+// Chrome label with a dark crisp 8-way integer-pixel outline
 void text_chrome(float x, float y, const std::string& s, float size, Rgba top, Rgba mid, Rgba bottom, Rgba outline,
                  float ow, float stretch) {
-    for (int i = 0; i < 12; ++i) {
-        const float a = float(i) * 6.2831853f / 12.0f;
-        text(x + std::cos(a) * ow, y + std::sin(a) * ow, s, size, outline, stretch);
-    }
+    const float r = std::max(1.0f, std::floor(ow + 0.5f));
+    static constexpr int kDirs[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    for (const auto& d : kDirs)
+        text(x + float(d[0]) * r, y + float(d[1]) * r, s, size, outline, stretch);
     text_grad3(x, y, s, size, top, mid, bottom, stretch);
 }
 
 // ---------------------------------------------------------------------------------------------
-// The game's help-bar words and icons (ui_option_key / ui_option_key02 of ui_option_wii.onz), packed in
-// one atlas: key at x 0, key02 at x 256
+// UI PNG image resources (controller diagrams, etc.)
 
-GLuint g_img_tex = 0;
-bool g_img_ok = false, g_img_tried = false;
-constexpr float kImgW = 384.0f, kImgH = 128.0f;
+GLuint g_custom_tex = 0;
 GLuint g_pad_xbox_tex = 0, g_pad_ps_tex = 0;
 int g_pad_xbox_w = 1, g_pad_xbox_h = 1, g_pad_ps_w = 1, g_pad_ps_h = 1;
 
@@ -436,6 +465,9 @@ GLuint load_ui_png(const char* path, int& out_w, int& out_h) {
     png_read_image(png, rows.data());
     png_destroy_read_struct(&png, &info, nullptr);
     std::fclose(f);
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        if (rgba[i + 3] == 0) rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
+    }
 
     GLuint tex = 0;
     gl.GenTextures(1, &tex);
@@ -449,37 +481,6 @@ GLuint load_ui_png(const char* path, int& out_w, int& out_h) {
     out_w = w;
     out_h = h;
     return tex;
-}
-
-void load_game_images() {
-    if (g_img_tried) return;
-    g_img_tried = true;
-    GameImage key, key02;
-    const char* arc = "one_wii/option/ui_option_wii.onz";
-    if (!load_game_image(arc, "ui_option_key.gvr", key) || !load_game_image(arc, "ui_option_key02.gvr", key02) ||
-        key.w != 256 || key.h != 128 || key02.w != 128 || key02.h != 128) {
-        std::cerr << "[Menu] game help-bar textures unavailable, drawn as text\n";
-        return;
-    }
-    std::vector<uint8_t> atlas(size_t(kImgW) * size_t(kImgH) * 4, 0);
-    for (int y = 0; y < 128; ++y) {
-        std::memcpy(&atlas[(size_t(y) * 384) * 4], &key.rgba[size_t(y) * 256 * 4], 256 * 4);
-        std::memcpy(&atlas[(size_t(y) * 384 + 256) * 4], &key02.rgba[size_t(y) * 128 * 4], 128 * 4);
-    }
-    gl.GenTextures(1, &g_img_tex);
-    gl.BindTexture(GL_TEXTURE_2D, g_img_tex);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 384, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas.data());
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    g_img_ok = true;
-}
-
-// Texel rectangle of the atlas drawn at (x, y top) with k pixels per texel
-void game_sprite(float x, float y, int tx, int ty, int tw, int th, float k, Rgba col = kWhite) {
-    image(x, y, float(tw) * k, float(th) * k, float(tx) / kImgW, float(ty) / kImgH, float(tx + tw) / kImgW,
-          float(ty + th) / kImgH, col);
 }
 
 bool init_gl() {
@@ -509,7 +510,6 @@ bool init_gl() {
     attr(5, 4, offsetof(UiVertex, bcol));
     attr(6, 2, offsetof(UiVertex, u));
     attr(7, 1, offsetof(UiVertex, kind));
-    load_game_images();
     g_pad_xbox_tex = load_ui_png("textures/ui_pad_xbox.png", g_pad_xbox_w, g_pad_xbox_h);
     g_pad_ps_tex = load_ui_png("textures/ui_pad_ps.png", g_pad_ps_w, g_pad_ps_h);
     if (!g_pad_xbox_tex) std::cerr << "[Menu] failed to load textures/ui_pad_xbox.png\n";
@@ -524,10 +524,10 @@ void draw_custom_tex(int dw, int dh, GLuint tex, float x, float y, float w, floa
     if (!tex) return;
     flush(dw, dh);
     image(x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, fade(kWhite, a));
-    const GLuint keep = g_img_tex;
-    g_img_tex = tex;
+    const GLuint keep = g_custom_tex;
+    g_custom_tex = tex;
     flush(dw, dh);
-    g_img_tex = keep;
+    g_custom_tex = keep;
 }
 
 void flush(int dw, int dh) {
@@ -551,9 +551,9 @@ void flush(int dw, int dh) {
     gl.Uniform1i(g_u_font, 0);
     gl.Uniform1i(g_u_img, 1);
     gl.ActiveTexture(GL_TEXTURE1);
-    gl.BindTexture(GL_TEXTURE_2D, g_img_tex);
+    gl.BindTexture(GL_TEXTURE_2D, g_custom_tex);
     gl.ActiveTexture(GL_TEXTURE0);
-    gl.BindTexture(GL_TEXTURE_2D, g_cur->tex);
+    gl.BindTexture(GL_TEXTURE_2D, (g_cur && g_cur->cur) ? g_cur->cur->tex : 0);
     gl.BindVertexArray(g_vao);
     gl.BindBuffer(GL_ARRAY_BUFFER, g_vbo);
     gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(g_verts.size() * sizeof(UiVertex)), g_verts.data(), GL_STREAM_DRAW);
@@ -563,13 +563,15 @@ void flush(int dw, int dh) {
     g_verts.clear();
 }
 
-// Switches the font of the batched text (flushes what was batched with the other atlas)
+// Switches the font and native-pixel atlas of the batched text (flushes on font or px size change)
 int g_dw = 0, g_dh = 0;
 float g_H = 720.0f;  // height of the game's 4:3 image, the unit of every measurement below
-void use_font(Font& f) {
-    if (g_cur != &f) flush(g_dw, g_dh);
+void use_font(Font& f, float size = 0.0f) {
+    const int wanted = (size > 0.0f) ? std::clamp(int(std::lround(size)), 10, 128)
+                                     : std::clamp(int(std::lround(g_H * (&f == &g_tech ? 0.05f : 0.045f))), 10, 128);
+    if (g_cur != &f || f.px != wanted) flush(g_dw, g_dh);
     g_cur = &f;
-    build_font(f, std::max(12, int(std::lround(g_H * (&f == &g_tech ? 0.05f : 0.045f)))));
+    build_font(f, wanted);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -614,7 +616,8 @@ bool entry_shown() { return options_screen_shown() && !g_opt_animating.load(); }
 int g_tab = 0;
 int g_row = 0;  // -1: category strip, 0..n-1 options, n: Default Settings
 int g_scroll = 0;
-int g_rebind_row = -1;  // >= 0 while waiting for key or pad button in Controls tab
+int g_rebind_act = -1;  // >= 0 while waiting for key or pad button in Controls tab
+input::Profile g_ctrl_profile = input::Profile::kDay;
 bool g_preview = false;  // F1 menu: only the selected row over the game, to judge a setting live
 clk::time_point g_reset_armed{};
 clk::time_point g_start = clk::now();
@@ -635,7 +638,7 @@ std::vector<const gfx::OptionDesc*> tab_options(int tab) {
 }
 
 int tab_row_count(int tab) {
-    return (tab == gfx::kTabControls) ? int(input::kActCount) : int(tab_options(tab).size());
+    return (tab == gfx::kTabControls) ? (1 + int(input::kActCount)) : int(tab_options(tab).size());
 }
 
 void set_open(bool open, bool in_options = false) {
@@ -643,22 +646,28 @@ void set_open(bool open, bool in_options = false) {
     if (g_open.exchange(open) == open) return;
     g_hold_block = true;  // whatever opened / closed the menu must be released before the game sees input
     g_reset_armed = {};
-    g_rebind_row = -1;
+    g_rebind_act = -1;
     g_preview = false;
-    if (open) g_row = 0;
+    if (open) {
+        g_row = 0;
+        g_ctrl_profile = gxgl::is_werehog() ? input::Profile::kNight : input::Profile::kDay;
+    }
     std::cout << "[Menu] Graphics Settings " << (open ? "opened" : "closed") << "\n";
 }
 
 void move_row(int d) {
     const int n = tab_row_count(g_tab);  // + Default/Reset row
     g_row = std::clamp(g_row + d, -1, n);
+    g_rebind_act = -1;
     g_reset_armed = {};
 }
 
 void change_tab(int d) {
     g_tab = (g_tab + d + gfx::kTabCount) % gfx::kTabCount;
     g_scroll = 0;
-    g_rebind_row = -1;
+    g_rebind_act = -1;
+    if (g_tab == gfx::kTabControls)
+        g_ctrl_profile = gxgl::is_werehog() ? input::Profile::kNight : input::Profile::kDay;
     if (g_row >= 0) g_row = 0;
     g_reset_armed = {};
 }
@@ -682,10 +691,17 @@ void change_value(int d, bool wrap) {
         return;
     }
     if (g_tab == gfx::kTabControls) {
-        if (g_row >= int(input::kActCount)) {
+        if (g_row == 0) {
+            if (d != 0 || wrap) {
+                g_ctrl_profile = (g_ctrl_profile == input::Profile::kDay) ? input::Profile::kNight
+                                                                          : input::Profile::kDay;
+                g_rebind_act = -1;
+                g_flash = clk::now();
+            }
+        } else if (g_row >= 1 + int(input::kActCount)) {
             if (wrap) reset_pressed();
         } else if (wrap) {
-            g_rebind_row = g_row;
+            g_rebind_act = g_row - 1;
         }
         return;
     }
@@ -764,15 +780,15 @@ void leave_entry() {
 }
 }  // namespace
 
-bool is_rebinding() { return g_open.load() && g_tab == gfx::kTabControls && g_rebind_row >= 0; }
+bool is_rebinding() { return g_open.load() && g_tab == gfx::kTabControls && g_rebind_act >= 0; }
 
 void on_rebind_key(int sc) {
     if (!is_rebinding()) return;
     if (sc != kEsc) {
-        input::set_key(g_rebind_row, sc);
+        input::set_key(g_ctrl_profile, g_rebind_act, sc);
         g_flash = clk::now();
     }
-    g_rebind_row = -1;
+    g_rebind_act = -1;
 }
 
 void on_mouse_wheel(int dy) {
@@ -783,7 +799,7 @@ void on_mouse_wheel(int dy) {
 void on_mouse_click(int x, int y, int button) {
     if (button != 1 && button != 3) return;
     if (g_open.load() && button == 3) {
-        if (g_rebind_row >= 0) g_rebind_row = -1;
+        if (g_rebind_act >= 0) g_rebind_act = -1;
         else close_menu();
         return;
     }
@@ -794,12 +810,14 @@ void on_mouse_click(int x, int y, int button) {
             g_tab = r.idx;
             g_scroll = 0;
             g_row = -1;
-            g_rebind_row = -1;
+            g_rebind_act = -1;
+            if (g_tab == gfx::kTabControls)
+                g_ctrl_profile = gxgl::is_werehog() ? input::Profile::kNight : input::Profile::kDay;
             return;
         }
         if (r.kind == HitRect::kRow) {
             g_row = r.idx;
-            g_rebind_row = -1;
+            g_rebind_act = -1;
             if (g_tab == gfx::kTabControls) {
                 change_value(1, true);
             } else {
@@ -899,26 +917,26 @@ void update() {
         if (pressed(0)) set_open(true, true);
         else if (pressed(1) || (up && !prev_up)) leave_entry();
     } else if (g_open.load()) {
-        if (g_rebind_row >= 0) {
+        if (g_rebind_act >= 0) {
             for (int i = 0; i < 15; ++i) {
                 if (pressed(i)) {
-                    input::set_pad(g_rebind_row, i);
-                    g_rebind_row = -1;
+                    input::set_pad(g_ctrl_profile, g_rebind_act, i);
+                    g_rebind_act = -1;
                     g_flash = clk::now();
                     std::memcpy(prev_b, now_b, sizeof(prev_b));
                     return;
                 }
             }
             if (gxgl::pad_axis(4) > 0.6f) {
-                input::set_pad(g_rebind_row, -1);
-                g_rebind_row = -1;
+                input::set_pad(g_ctrl_profile, g_rebind_act, -1);
+                g_rebind_act = -1;
                 g_flash = clk::now();
                 std::memcpy(prev_b, now_b, sizeof(prev_b));
                 return;
             }
             if (gxgl::pad_axis(5) > 0.6f) {
-                input::set_pad(g_rebind_row, -2);
-                g_rebind_row = -1;
+                input::set_pad(g_ctrl_profile, g_rebind_act, -2);
+                g_rebind_act = -1;
                 g_flash = clk::now();
                 std::memcpy(prev_b, now_b, sizeof(prev_b));
                 return;
@@ -1067,7 +1085,7 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
     const gfx::GfxConfig cfg = gfx::get();
     const bool is_ctrl = (g_tab == gfx::kTabControls);
     const auto opts = tab_options(g_tab);
-    const int n = is_ctrl ? int(input::kActCount) : int(opts.size());
+    const int n = is_ctrl ? (1 + int(input::kActCount)) : int(opts.size());
     g_row = std::clamp(g_row, -1, n);
 
     // Frame and body
@@ -1080,7 +1098,7 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
     // Title: grey block, white title, cyan double underline
     const float left = w.x0 + 0.048f;
     box(X(left), Y(w.y0 + 0.0595f), S(0.0125f), S(0.0334f), 0.0f, fade(kTitleBlock, a));
-    use_font(g_sans);
+    use_font(g_sans, S(0.036f));
     const std::string title = tr("Graphics Settings");
     text(X(w.x0 + 0.0877f), Y(w.y0 + 0.0915f), title, S(0.036f), fade(kTitle, a),
          fit_stretch(title, S(0.036f), S(w.right - w.x0 - 0.10f), 1.04f));
@@ -1088,8 +1106,8 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
     box(ul_x, Y(w.y0 + 0.095f), ul_w, S(0.0021f), 0.0f, fade(kUnderline, a));
     box(ul_x, Y(w.y0 + 0.0971f), ul_w, S(0.0021f), 0.0f, fade(kUnderline2, a));
 
-    // Category strip (row -1): three small buttons, LB / RB or Left / Right on it
-    use_font(g_tech);
+    // Category strip (row -1): tabs, LB / RB or Left / Right on it
+    use_font(g_tech, S(0.024f));
     {
         const float y = Y(w.y0 + 0.123f), h = S(0.038f), gap = S(0.012f);
         const float tw = (S(w.right - left) - gap * float(gfx::kTabCount - 1)) / float(gfx::kTabCount);
@@ -1104,14 +1122,19 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
         }
     }
 
-    // Option rows, then Default Settings
+    // Option rows (split with controller diagram panel on Controls tab when wide enough)
+    const bool show_pad_panel = is_ctrl && (w.right - left) >= 0.82f && (g_pad_xbox_tex || g_pad_ps_tex);
+    const float panel_gap = show_pad_panel ? 0.026f : 0.0f;
+    const float panel_w = show_pad_panel ? std::min(0.35f, (w.right - left) * 0.36f) : 0.0f;
+    const float rows_right = show_pad_panel ? (w.right - panel_w - panel_gap) : w.right;
+    use_font(g_tech, S(0.027f));
     const float row_y0 = w.y0 + 0.174f, pitch = 0.057f, rh = 0.048f;
     const int total = n + 1;
     const int sel_row = std::max(g_row, 0);
     if (sel_row < g_scroll) g_scroll = sel_row;
     if (sel_row >= g_scroll + w.visible) g_scroll = sel_row - w.visible + 1;
     g_scroll = std::clamp(g_scroll, 0, std::max(0, total - w.visible));
-    const float rx = X(left), rw = S(w.right - left);
+    const float rx = X(left), rw = S(rows_right - left);
     for (int i = g_scroll; i < total && i < g_scroll + w.visible; ++i) {
         const float y = Y(row_y0 + float(i - g_scroll) * pitch), h = S(rh);
         const bool sel = focus && i == g_row;
@@ -1125,42 +1148,63 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
             continue;
         }
         if (is_ctrl) {
-            const std::string name = input::action_label(i);
+            if (i == 0) {
+                const std::string name = tr("Controls");
+                const std::string v = tr(g_ctrl_profile == input::Profile::kNight ? "Night (Werehog)" : "Day (Sonic)");
+                const float arrow = S(0.022f);
+                const float vst = fit_stretch(v, size, rw * 0.48f);
+                const float vw = text_width(v, size, vst);
+                const float vx = rx + rw - S(0.035f) - (sel ? arrow : 0.0f) - vw;
+                const float st = fit_stretch(name, size, vx - rx - S(0.06f));
+                label(rx + S(0.03f), base, name, size, sel, a, st);
+                label(vx, base, v, size, sel, a, vst);
+                if (sel) {
+                    const std::string l = has_glyph(kArrowL) ? "◀" : "<", r = has_glyph(kArrowR) ? "▶" : ">";
+                    const float as = S(0.018f);
+                    text(vx - arrow, base - S(0.002f), l, as, fade(kBracket, a));
+                    text(rx + rw - S(0.035f) - text_width(r, as) + S(0.004f), base - S(0.002f), r, as, fade(kBracket, a));
+                }
+                continue;
+            }
+            const int act = i - 1;
+            const std::string name = tr(input::action_label(g_ctrl_profile, act));
             std::string v;
-            if (g_rebind_row == i) {
+            if (g_rebind_act == act) {
                 v = tr("Press any key or button...");
             } else {
                 const gxgl::PadType pt = (cfg.controller_icons == 2 || (cfg.controller_icons == 0 && gxgl::pad_type() == gxgl::PadType::PlayStation))
                                              ? gxgl::PadType::PlayStation : gxgl::PadType::Xbox;
-                v = std::string(input::scancode_name(input::key_code(i))) + "  /  " +
-                    input::pad_btn_name(input::pad_code(i), pt);
+                v = std::string(input::scancode_name(input::key_code(g_ctrl_profile, act))) + "  /  " +
+                    input::pad_btn_name(input::pad_code(g_ctrl_profile, act), pt);
             }
             const float vst = fit_stretch(v, size, rw * 0.48f);
             const float vw = text_width(v, size, vst);
             const float vx = rx + rw - S(0.035f) - vw;
             const float st = fit_stretch(name, size, vx - rx - S(0.06f));
             label(rx + S(0.03f), base, name, size, sel, a, st);
-            if (g_rebind_row == i) text(vx, base, v, size, fade(kWarn, a), vst);
+            if (g_rebind_act == act) text(vx, base, v, size, fade(kWarn, a), vst);
             else label(vx, base, v, size, sel, a, vst);
             continue;
         }
         const gfx::OptionDesc& o = *opts[size_t(i)];
         const bool lock = gfx::locked(o);
+        const bool fxaa_overridden = !lock && std::strcmp(o.key, "fxaa") == 0 && cfg.aa_mode >= 2;
         char val[64];
         gfx::format_value(o, cfg.*o.field, val, sizeof(val));
-        std::string v = tr(val);
+        std::string v = fxaa_overridden ? std::string(tr("Overridden by AA Mode")) : std::string(tr(val));
         if (lock) v += " (env)";
+        const bool grey = lock || fxaa_overridden;
         // value on the right, its arrows while selected; the label takes what is left
         const float vst = fit_stretch(v, size, rw * 0.42f);
         const float vw = text_width(v, size, vst);
         const float arrow = S(0.022f);
-        const float vx = rx + rw - S(0.035f) - (sel ? arrow : 0.0f) - vw;
+        const float vx = rx + rw - S(0.035f) - ((sel && !grey) ? arrow : 0.0f) - vw;
         const std::string name = tr(o.label);
         const float st = fit_stretch(name, size, vx - rx - S(0.06f));
         label(rx + S(0.03f), base, name, size, sel, a, st);
-        if (lock) text(vx, base, v, size, fade(kLocked, a), vst);
+        if (grey) text(vx, base, v, size, fade(kLocked, a), vst);
         else label(vx, base, v, size, sel, a, vst);
-        if (sel && !lock) {
+        if (sel && !grey) {
             const std::string l = has_glyph(kArrowL) ? "◀" : "<", r = has_glyph(kArrowR) ? "▶" : ">";
             const float as = S(0.018f);
             text(vx - arrow, base - S(0.002f), l, as, fade(kBracket, a));
@@ -1169,14 +1213,45 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
     }
     // More rows above / below
     if (g_scroll > 0 || g_scroll + w.visible < total) {
-        const float ax = X(w.right) + S(0.012f), as = S(0.02f);
+        use_font(g_sans, S(0.020f));
+        const float ax = X(rows_right) + S(0.010f), as = S(0.02f);
         if (g_scroll > 0 && has_glyph(kArrowU)) text(ax, Y(row_y0) + as, "▲", as, fade(kFrame, a));
         if (g_scroll + w.visible < total && has_glyph(kArrowD))
             text(ax, Y(row_y0 + float(w.visible - 1) * pitch + rh), "▼", as, fade(kFrame, a));
     }
 
-    // Description of the selected row
-    use_font(g_sans);
+    if (show_pad_panel) {
+        const float px = X(rows_right + panel_gap), py = Y(row_y0);
+        const float pw = S(panel_w), ph = S(float(w.visible - 1) * pitch + rh);
+        box_v(px, py, pw, ph, S(0.010f), fade(hex(0x071B2A), 0.78f * a), fade(hex(0x030E18), 0.88f * a),
+              std::max(1.0f, S(0.002f)), fade(kUnderline, 0.55f * a));
+        const int pad_idx = active_pad_index();
+        const GLuint ptex = (pad_idx == 1) ? g_pad_ps_tex : g_pad_xbox_tex;
+        const int ptw = (pad_idx == 1) ? g_pad_ps_w : g_pad_xbox_w;
+        const int pth = (pad_idx == 1) ? g_pad_ps_h : g_pad_xbox_h;
+        const float pad_m = S(0.014f);
+        const float lbl_band = S(0.068f);
+        if (ptex && ptw > 0 && pth > 0) {
+            const float avail_w = std::max(1.0f, pw - 2.0f * pad_m);
+            const float avail_h = std::max(1.0f, ph - 2.0f * pad_m - lbl_band);
+            const float sc = std::min(avail_w / float(ptw), avail_h / float(pth));
+            const float dw_i = float(ptw) * sc, dh_i = float(pth) * sc;
+            draw_custom_tex(g_dw, g_dh, ptex, px + (pw - dw_i) * 0.5f, py + pad_m + (avail_h - dh_i) * 0.5f, dw_i,
+                            dh_i, a);
+        }
+        use_font(g_tech, S(0.022f));
+        const std::string p_name = tr(pad_idx == 1 ? "PlayStation" : "Xbox");
+        const float p_sz = S(0.022f), p_st = fit_stretch(p_name, p_sz, pw - S(0.03f));
+        label(px + (pw - text_width(p_name, p_sz, p_st)) * 0.5f, py + ph - S(0.044f), p_name, p_sz, true, a, p_st);
+        use_font(g_sans, S(0.019f));
+        const std::string m_name = tr(g_ctrl_profile == input::Profile::kNight ? "Night (Werehog)" : "Day (Sonic)");
+        const float m_sz = S(0.019f), m_st = fit_stretch(m_name, m_sz, pw - S(0.03f));
+        text(px + (pw - text_width(m_name, m_sz, m_st)) * 0.5f, py + ph - S(0.016f), m_name, m_sz, fade(kHelpText, a),
+             m_st);
+    }
+
+    // Description of the selected row (up to 4 wrapped lines)
+    use_font(g_sans, S(0.021f));
     std::string d;
     Rgba dc = kHelpText;
     if (focus) {
@@ -1184,22 +1259,33 @@ void draw_window(const Window& w, bool focus, float a, clk::time_point now) {
             d = std::string(tr("Category")) + " :  LB / RB  " + (has_glyph(kArrowL) ? "◀ ▶" : "< >");
         } else if (g_row == n) {
             const bool armed = now - g_reset_armed < std::chrono::seconds(3);
-            d = armed ? tr("Press again to confirm.") : tr("Restores every graphics setting to its default.");
+            d = armed ? tr("Press again to confirm.")
+                      : tr(is_ctrl ? "Restores default keyboard and controller bindings."
+                                   : "Restores every graphics setting to its default.");
             if (armed) dc = kWarn;
         } else if (is_ctrl) {
-            d = (g_rebind_row == g_row) ? tr("Press any key or button...") : std::string(input::action_label(g_row)) + " : A / Enter";
+            if (g_row == 0) {
+                d = std::string(tr("Day (Sonic)")) + "  /  " + tr("Night (Werehog)") + "  " +
+                    (has_glyph(kArrowL) ? "◀ ▶" : "< >");
+            } else {
+                const int act = g_row - 1;
+                d = (g_rebind_act == act) ? tr("Press any key or button...")
+                                          : std::string(tr(input::action_label(g_ctrl_profile, act))) + " : A / Enter";
+            }
         } else {
             const gfx::OptionDesc& o = *opts[size_t(g_row)];
             d = tr(o.help);
             if (gfx::locked(o)) d += std::string("  ") + tr("Forced by an SWA_ environment variable.");
+            else if (std::strcmp(o.key, "fxaa") == 0 && cfg.aa_mode >= 2)
+                d += std::string("  ") + tr("Overridden by AA Mode");
         }
     }
     const float ds = S(0.021f);
-    const float dy = row_y0 + float(w.visible - 1) * pitch + rh + 0.032f;
+    const float dy = row_y0 + float(w.visible - 1) * pitch + rh + 0.028f;
     int line_no = 0;
     for (const std::string& line : wrap(d, ds, S(w.right - left))) {
-        if (line_no == 2) break;
-        text(X(left), Y(dy + 0.027f * float(line_no++)), line, ds, fade(dc, a));
+        if (line_no == 4) break;
+        text(X(left), Y(dy + 0.024f * float(line_no++)), line, ds, fade(dc, a));
     }
 }
 
@@ -1211,14 +1297,14 @@ void draw_controller_subwindow(int dw, int dh, bool focus, float a) {
     const float fx = X(x0), fy = Y(y0), fw = S(x1 - x0), fh = S(y1 - y0);
     const float lw = std::max(1.5f, S(0.0028f));
 
-    // Opaque frame covering the legacy Wii/Classic/GameCube sub-panel
+    // Opaque frame covering the controller icon style sub-panel
     box(fx - S(0.004f), fy - S(0.004f), fw + S(0.008f), fh + S(0.008f), S(0.016f), {0, 0, 0, 0}, S(0.005f),
         fade(kFrame, 0.18f * a));
     box_v(fx, fy, fw, fh, S(0.012f), fade(kWinTop, 0.99f * a), fade(kWinBottom, 0.99f * a), lw, fade(kFrame, a));
 
     const float left = x0 + 0.048f;
     box(X(left), Y(y0 + 0.0595f), S(0.0125f), S(0.0334f), 0.0f, fade(kTitleBlock, a));
-    use_font(g_sans);
+    use_font(g_sans, S(0.036f));
     const std::string title = tr("Controller Settings");
     text(X(x0 + 0.0877f), Y(y0 + 0.0915f), title, S(0.036f), fade(kTitle, a),
          fit_stretch(title, S(0.036f), S(right_u - x0 - 0.10f), 1.04f));
@@ -1234,7 +1320,7 @@ void draw_controller_subwindow(int dw, int dh, bool focus, float a) {
     const int tws[2] = {g_pad_xbox_w, g_pad_ps_w};
     const int ths[2] = {g_pad_xbox_h, g_pad_ps_h};
 
-    use_font(g_tech);
+    use_font(g_tech, S(0.030f));
     for (int i = 0; i < 2; ++i) {
         const float y = Y(row_y0 + float(i) * pitch), h = S(rh);
         const bool is_active = (i == active_idx);
@@ -1270,31 +1356,72 @@ void draw_controller_subwindow(int dw, int dh, bool focus, float a) {
     }
 }
 
-// The game's help bar (Options screen, bottom): D-pad Select, A Accept, B Back, from its own textures
+// Crisp modern Xbox / PlayStation help bar (D-Pad Select, A/Cross Accept, B/Circle Back)
 void help_bar(float a) {
-    const Lang lang = language();
-    static const int cell[kLangCount][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}};  // col, row
-    const int c = cell[lang][0], r = cell[lang][1];
-    const float k = S(0.00205f), cy = Y(0.904f), hx = (g_aspect - 4.0f / 3.0f) * 0.5f;
-    if (g_img_ok) {
-        game_sprite(X(0.308f + hx), cy - 13.0f * k, 256 + 41, 102, 24, 26, k, fade(kWhite, a));          // D-pad
-        game_sprite(X(0.352f + hx), cy - 16.0f * k, 256 + c * 64, r * 32, 64, 32, k, fade(kWhite, a));  // Select
-        game_sprite(X(0.585f + hx), cy - 12.0f * k, 49, 96, 20, 24, k, fade(kWhite, a));                // A
-        game_sprite(X(0.629f + hx), cy - 16.0f * k, c * 64, r * 32, 64, 32, k, fade(kWhite, a));         // Accept
-        game_sprite(X(0.889f + hx), cy - 12.0f * k, 75, 96, 20, 24, k, fade(kWhite, a));                // B
-        game_sprite(X(0.931f + hx), cy - 16.0f * k, 128 + c * 64, r * 32, 64, 32, k, fade(kWhite, a));   // Back
-        return;
-    }
-    use_font(g_sans);
-    const float size = S(0.034f);
-    const auto item = [&](float x, const char* key, const char* word) {
-        box(X(x), cy - S(0.019f), S(0.038f), S(0.038f), S(0.019f), {0, 0, 0, 0}, S(0.003f), fade(kWhite, a));
-        text(X(x) + (S(0.038f) - text_width(key, size * 0.7f)) * 0.5f, cy + size * 0.25f, key, size * 0.7f, fade(kWhite, a));
-        text(X(x + 0.05f), cy + size * 0.36f, tr(word), size, fade(kWhite, a));
+    const bool ps = (active_pad_index() == 1);
+    const float font_sz = S(0.030f);
+    use_font(g_sans, font_sz);
+    const float icon_d = S(0.038f), r = icon_d * 0.5f, gap_lbl = S(0.014f), item_gap = S(0.070f);
+    const float cy = Y(0.904f);
+
+    const std::string lbl_sel = tr("Select");
+    const std::string lbl_ok = tr("Accept");
+    const std::string lbl_back = tr("Back");
+    const float w0 = icon_d + gap_lbl + text_width(lbl_sel, font_sz);
+    const float w1 = icon_d + gap_lbl + text_width(lbl_ok, font_sz);
+    const float w2 = icon_d + gap_lbl + text_width(lbl_back, font_sz);
+    const float total_w = w0 + w1 + w2 + 2.0f * item_gap;
+    float cur_x = X(g_aspect * 0.5f) - total_w * 0.5f;
+
+    const auto draw_dpad = [&](float x) {
+        const float iy = cy - r;
+        box_v(x, iy, icon_d, icon_d, r, fade(hex(0x16222E), a), fade(hex(0x0B1218), a),
+              std::max(1.2f, S(0.0020f)), fade(hex(0x6D869C), a));
+        const float cw = icon_d * 0.24f, cl = icon_d * 0.64f;
+        const float cx0 = x + r, cy0 = cy;
+        box(cx0 - cw * 0.5f, cy0 - cl * 0.5f, cw, cl, cw * 0.22f, fade(hex(0xE8F2F8), a));
+        box(cx0 - cl * 0.5f, cy0 - cw * 0.5f, cl, cw, cw * 0.22f, fade(hex(0xE8F2F8), a));
     };
-    item(0.308f + hx, "+", "Select");
-    item(0.585f + hx, "A", "Accept");
-    item(0.889f + hx, "B", "Back");
+
+    const auto draw_xbox_btn = [&](float x, Rgba top, Rgba bot, Rgba rim, const char* txt) {
+        const float iy = cy - r;
+        box_v(x, iy, icon_d, icon_d, r, fade(top, a), fade(bot, a), std::max(1.2f, S(0.0022f)), fade(rim, a));
+        const float bsz = font_sz * 0.72f;
+        const float tw = text_width(txt, bsz);
+        text(x + (icon_d - tw) * 0.5f, cy + bsz * 0.35f, txt, bsz, fade(kWhite, a));
+    };
+
+    const auto draw_ps_cross = [&](float x) {
+        const float iy = cy - r;
+        box_v(x, iy, icon_d, icon_d, r, fade(hex(0x232C3A), a), fade(hex(0x111720), a),
+              std::max(1.2f, S(0.0022f)), fade(hex(0x6C829B), a));
+        const float bsz = font_sz * 0.86f;
+        const char* sym = has_glyph(0x00D7) ? "×" : "X";
+        const float tw = text_width(sym, bsz);
+        text(x + (icon_d - tw) * 0.5f, cy + bsz * 0.31f, sym, bsz, fade(hex(0x6EB8FF), a));
+    };
+
+    const auto draw_ps_circle = [&](float x) {
+        const float iy = cy - r;
+        box_v(x, iy, icon_d, icon_d, r, fade(hex(0x232C3A), a), fade(hex(0x111720), a),
+              std::max(1.2f, S(0.0022f)), fade(hex(0x6C829B), a));
+        const float rr = icon_d * 0.54f;
+        box(x + (icon_d - rr) * 0.5f, cy - rr * 0.5f, rr, rr, rr * 0.5f, {0, 0, 0, 0},
+            std::max(2.0f, S(0.0038f)), fade(hex(0xFF6675), a));
+    };
+
+    draw_dpad(cur_x);
+    text(cur_x + icon_d + gap_lbl, cy + font_sz * 0.35f, lbl_sel, font_sz, fade(kTitle, a));
+    cur_x += w0 + item_gap;
+
+    if (ps) draw_ps_cross(cur_x);
+    else draw_xbox_btn(cur_x, hex(0x36BD44), hex(0x1D7826), hex(0x0D4213), "A");
+    text(cur_x + icon_d + gap_lbl, cy + font_sz * 0.35f, lbl_ok, font_sz, fade(kTitle, a));
+    cur_x += w1 + item_gap;
+
+    if (ps) draw_ps_circle(cur_x);
+    else draw_xbox_btn(cur_x, hex(0xDF4242), hex(0x941F1F), hex(0x521010), "B");
+    text(cur_x + icon_d + gap_lbl, cy + font_sz * 0.35f, lbl_back, font_sz, fade(kTitle, a));
 }
 
 }  // namespace
@@ -1304,7 +1431,7 @@ void draw(int dw, int dh) {
     const clk::time_point now = clk::now();
     const bool hint = !open && now - g_start < std::chrono::seconds(8);
     const bool entry = entry_shown();
-    const bool attached = (open && g_in_options.load()) || (!open && g_entry_focus.load());
+    const bool attached = (open && g_in_options.load());
     const gfx::GfxConfig cfg_osd = gfx::get();
     const bool show_osd = (cfg_osd.show_fps != 0) && !freecam::active();
     const bool photo = freecam::active();
@@ -1366,7 +1493,7 @@ void draw(int dw, int dh) {
         if (t > 0.0f)  // soft white rim of the selected row
             box(right - bw * 0.5f, y + r, bw, h - 2.0f * r, bw * 0.5f, {1.0f, 1.0f, 1.0f, 0.55f * t});
 
-        use_font(g_tech);
+        use_font(g_tech, S(0.046f));
         // cap height of the game's labels (0.036 H); the game's labels end before 0.55 H
         const float size = S(0.046f), ow = std::max(1.5f, S(0.0026f));
         const std::string lbl = tr("Graphics Settings");
@@ -1392,16 +1519,16 @@ void draw(int dw, int dh) {
     if (attached) {
         if (entry) {
             const Window aw = (g_aspect >= 1.55f)
-                                  ? Window{0.805f, 0.2745f, g_aspect + 0.04f, 0.741f, g_aspect - 0.05f, 4, true}
-                                  : Window{0.618f, 0.2745f, 1.36f, 0.741f, 1.219f, 4, true};
+                                  ? Window{0.805f, 0.2745f, g_aspect + 0.04f, 0.790f, g_aspect - 0.05f, 4, true}
+                                  : Window{0.618f, 0.2745f, 1.36f, 0.790f, 1.219f, 4, true};
             draw_window(aw, open, win_a, now);
         }
         flush(dw, dh);
         g_scissor[2] = 0;
         return;
     }
-    if (entry && !g_entry_focus.load() && !open && g_opt_cursor.load() == kControllerRow) {
-        draw_controller_subwindow(dw, dh, g_pad_menu_open.load(), 1.0f);
+    if (entry && !g_entry_focus.load() && !open && g_pad_menu_open.load()) {
+        draw_controller_subwindow(dw, dh, true, 1.0f);
         flush(dw, dh);
         g_scissor[2] = 0;
         return;
@@ -1410,7 +1537,7 @@ void draw(int dw, int dh) {
     g_scissor[2] = 0;
 
     if (hint && !open) {
-        use_font(g_sans);
+        use_font(g_sans, S(0.026f));
         const std::string msg = std::string("F1 / L3+R3 :  ") + tr("Graphics Settings");
         const float size = S(0.026f), w = text_width(msg, size) + S(0.05f), h = S(0.05f);
         const float x = float(dw) - w - S(0.025f), y = S(0.025f);
@@ -1421,7 +1548,7 @@ void draw(int dw, int dh) {
     }
     if (!open) {
         if (show_osd) {
-            use_font(g_sans);
+            use_font(g_sans, S(0.022f));
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%.1f FPS  |  %.1f ms", double(gxgl::current_fps()),
                           double(gxgl::current_frametime_ms()));
@@ -1432,7 +1559,7 @@ void draw(int dw, int dh) {
             text(px + S(0.015f), py + ph * 0.5f + size * 0.35f, buf, size, kTitle);
         }
         if (photo) {
-            use_font(g_sans);
+            use_font(g_sans, S(0.021f));
             const std::string pmsg = std::string(tr("Photo Mode (F2)")) +
                                      (freecam::frozen() ? "  [PAUSE]  " : "  ") +
                                      "|  F3: Pause  |  F12: Capture  |  WASD + Stick";
@@ -1445,7 +1572,7 @@ void draw(int dw, int dh) {
         return;
     }
 
-    // Opened over the game (F1 / L3+R3): the game dimmed, a full window in the middle, the game's help bar
+    // Opened over the game (F1 / L3+R3): the game dimmed, a full window in the middle, the modern help bar
     const float cx = g_aspect * 0.5f;
     if (g_preview) {  // the game stays visible: the selected row only
         const auto opts = tab_options(g_tab);
@@ -1458,7 +1585,7 @@ void draw(int dw, int dh) {
             const float rx = X(w.x0 + 0.03f), rw = S(w.x1 - w.x0 - 0.06f), y = Y(w.y0 + 0.045f), h = S(0.048f);
             const gfx::OptionDesc& o = *opts[size_t(g_row)];
             button(rx, y, rw, h, true, true, 1.0f);
-            use_font(g_tech);
+            use_font(g_tech, S(0.027f));
             char val[64];
             gfx::format_value(o, gfx::get().*o.field, val, sizeof(val));
             const float size = S(0.027f), base = y + h * 0.5f + size * 0.36f;
@@ -1476,7 +1603,9 @@ void draw(int dw, int dh) {
     }
     box(0, 0, float(dw), float(dh), 0.0f, {0.0f, 0.02f, 0.04f, 0.72f});
     box_v(0, Y(0.85f), float(dw), float(dh) - Y(0.85f), 0.0f, {0, 0, 0, 0}, {0, 0, 0, 0.85f});
-    const Window w{cx - 0.42f, 0.15f, cx + 0.42f, 0.15f + 0.170f + 5.0f * 0.057f + 0.048f + 0.11f, cx + 0.372f, 6, false};
+    const float half_w = (g_tab == gfx::kTabControls && g_aspect >= 1.33f) ? 0.56f : 0.42f;
+    const Window w{cx - half_w, 0.15f, cx + half_w, 0.15f + 0.174f + 5.0f * 0.057f + 0.048f + 0.145f,
+                   cx + half_w - 0.048f, 6, false};
     draw_window(w, true, 1.0f, now);
     help_bar(1.0f);
     flush(dw, dh);

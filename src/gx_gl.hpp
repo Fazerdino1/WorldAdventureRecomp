@@ -110,7 +110,9 @@ int turbo_speed();
 void set_remote_turbo(bool on);
 /// Night stage loaded (load_main_game/stage1xx) or Werehog active: A in the air stays a plain A (double jump).
 void set_werehog(bool on, const std::string& why);
-/// True while the Werehog sprint input (gamepad RT alone, or keyboard LShift) is held.
+/// True while Werehog (Night stage) controls and profile are active.
+bool is_werehog();
+/// True while the Werehog sprint input (gamepad RT alone, or keyboard R/LAlt) is held.
 bool werehog_dash_held();
 /// Classic Controller state (KPADEXStatus.cl) from the gamepad, face buttons by letter:
 /// Xbox A/B/X/Y -> a/b/x/y, LB/RB -> L/R, LT/RT -> ZL/ZR, sticks, D-pad, Start +, L3 -, Guide Home.

@@ -1,6 +1,7 @@
 // SWA_PROFILE=1: SIGPROF sampling profiler (1 kHz of process CPU time). Every 10 s the histogram of
 // sampled host instruction pointers is written to swa_profile.txt with /proc/self/maps, so that the
 // addresses can be resolved offline (nm / addr2line) without perf.
+#ifndef _WIN32
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -75,3 +76,4 @@ struct ProfilerInit {
 
 }  // namespace
 }  // namespace swa
+#endif

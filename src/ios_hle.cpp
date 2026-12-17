@@ -5,6 +5,8 @@
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -13,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace swa {
@@ -116,25 +119,67 @@ public:
             if (is_dir) {
                 dirs.push_back({be32(e + 8), full});
             } else {
-                extents_.push_back({uint64_t(be32(e + 4)) << 2, be32(e + 8), data_dir + "/files" + full});
+                Extent ext;
+                ext.off = uint64_t(be32(e + 4)) << 2;
+                ext.size = be32(e + 8);
+                ext.path = data_dir + "/files" + full;
+                extents_.push_back(std::move(ext));
             }
         }
         std::sort(extents_.begin(), extents_.end(), [](const Extent& a, const Extent& b) { return a.off < b.off; });
+        for (Extent& ext : extents_) {
+            if (const size_t at = ext.path.find("/load_main_game/stage");
+                at != std::string::npos && at + 21 < ext.path.size()) {
+                ext.sets_werehog = true;
+                ext.werehog_val = (ext.path[at + 21] == '1');
+                ext.stage_tag = ext.path.substr(at + 16);
+            } else if (ext.path.find("/ui_world_map") != std::string::npos) {
+                ext.sets_werehog = true;
+                ext.werehog_val = false;
+                ext.stage_tag = "world_map";
+            } else if (ext.path.find("/ui_capital_") != std::string::npos) {
+                ext.sets_werehog = true;
+                ext.werehog_val = false;
+                ext.stage_tag = "hub";
+            } else if (ext.path.find("/ui_title") != std::string::npos) {
+                ext.sets_werehog = true;
+                ext.werehog_val = false;
+                ext.stage_tag = "title";
+            }
+            ext.has_discord = (ext.path.find("ui_title") != std::string::npos ||
+                               ext.path.find("ui_option") != std::string::npos ||
+                               ext.path.find("stage") != std::string::npos);
+        }
+        last_extent_idx_ = SIZE_MAX;
+        last_notified_idx_ = SIZE_MAX;
         std::cout << "Disc map: " << extents_.size() << " extents (DOL @0x" << std::hex << dol_off
                   << ", FST @0x" << fst_off << std::dec << ")\n";
     }
 
+    ~Disc() {
+        for (auto& s : open_cache_) {
+            if (s.fd >= 0) {
+                ::close(s.fd);
+                s.fd = -1;
+            }
+        }
+    }
+
     bool read(uint8_t* dst, uint64_t off, uint32_t len) {
         const uint64_t end = off + len;
+        if (last_extent_idx_ < extents_.size()) {
+            const Extent& cur = extents_[last_extent_idx_];
+            if (cur.off <= off && end <= cur.off + cur.size) {
+                return read_extent(last_extent_idx_, dst, off - cur.off, len);
+            }
+        }
         auto it = std::upper_bound(extents_.begin(), extents_.end(), off,
                                    [](uint64_t o, const Extent& e) { return o < e.off; });
         if (it != extents_.begin()) --it;
         if (it != extents_.end() && it->off <= off && end <= it->off + it->size) {
-            std::ifstream& f = open(it->path);
-            f.clear();
-            f.seekg(static_cast<std::streamoff>(off - it->off));
-            f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
-            return true;
+            const size_t idx = static_cast<size_t>(it - extents_.begin());
+            last_extent_idx_ = idx;
+            return read_extent(idx, dst, off - it->off, len);
         }
         std::memset(dst, 0, len);
         bool any = false;
@@ -142,10 +187,9 @@ public:
             const uint64_t lo = std::max(off, it->off);
             const uint64_t hi = std::min(end, it->off + it->size);
             if (lo >= hi) continue;
-            std::ifstream& f = open(it->path);
-            f.clear();
-            f.seekg(static_cast<std::streamoff>(lo - it->off));
-            f.read(reinterpret_cast<char*>(dst + (lo - off)), static_cast<std::streamsize>(hi - lo));
+            const size_t idx = static_cast<size_t>(it - extents_.begin());
+            last_extent_idx_ = idx;
+            read_extent(idx, dst + (lo - off), lo - it->off, uint32_t(hi - lo));
             any = true;
         }
         return any;
@@ -159,6 +203,10 @@ private:
         uint64_t off;
         uint64_t size;
         std::string path;
+        bool sets_werehog = false;
+        bool werehog_val = false;
+        bool has_discord = false;
+        std::string stage_tag;
     };
 
     static uint32_t be32(const uint8_t* p) {
@@ -171,37 +219,111 @@ private:
     void add(uint64_t off, const std::string& path) {
         std::error_code ec;
         const auto size = fs::file_size(path, ec);
-        if (!ec) extents_.push_back({off, size, path});
+        if (!ec) {
+            Extent ext;
+            ext.off = off;
+            ext.size = size;
+            ext.path = path;
+            extents_.push_back(std::move(ext));
+        }
     }
-    std::ifstream& open(const std::string& path) {
-        gxgl::note_loading_io();
+    static size_t detect_ram_cache_budget() {
+        std::ifstream f("/proc/meminfo");
+        std::string key;
+        size_t kb = 0;
+        while (f >> key >> kb) {
+            if (key == "MemTotal:") break;
+            f.ignore(256, '\n');
+        }
+        const size_t gb = kb / (1024u * 1024u);
+        if (gb >= 24) return 4ULL * 1024u * 1024u * 1024u;  // 4 GB on 32 GB+ systems
+        if (gb >= 14) return 2ULL * 1024u * 1024u * 1024u;  // 2 GB on 16 GB systems
+        if (gb >= 7) return 512ULL * 1024u * 1024u;         // 512 MB on 8 GB systems
+        return 128ULL * 1024u * 1024u;                      // 128 MB on low-RAM systems
+    }
+    int open_fd(size_t ext_idx) {
+        const Extent& ext = extents_[ext_idx];
         ++open_tick_;
         size_t lru = 0;
         for (size_t i = 0; i < open_cache_.size(); ++i) {
-            if (open_cache_[i].path == path) {
+            if (open_cache_[i].ext_idx == ext_idx && open_cache_[i].fd >= 0) {
                 open_cache_[i].used = open_tick_;
-                return open_cache_[i].stream;
+                return open_cache_[i].fd;
             }
             if (open_cache_[i].used < open_cache_[lru].used) lru = i;
         }
-        // The stage folder tells which character is played: stage0xx day (Sonic), stage1xx night (Werehog)
-        discord::note_archive(path);
-        if (const size_t at = path.find("/load_main_game/stage"); at != std::string::npos && at + 21 < path.size())
-            gxgl::set_werehog(path[at + 21] == '1', path.substr(at + 16));
         auto& slot = open_cache_[lru];
-        slot.stream.close();
-        if (slot.buf.empty()) slot.buf.resize(65536);
-        slot.stream.rdbuf()->pubsetbuf(slot.buf.data(), std::streamsize(slot.buf.size()));
-        slot.stream.open(path, std::ios::binary);
-        slot.path = path;
+        if (slot.fd >= 0) ::close(slot.fd);
+        slot.fd = ::open(ext.path.c_str(), O_RDONLY);
+        slot.ext_idx = ext_idx;
         slot.used = open_tick_;
-        return slot.stream;
+        return slot.fd;
+    }
+    bool read_extent(size_t ext_idx, uint8_t* dst, uint64_t rel_off, uint32_t len) {
+        gxgl::note_loading_io();
+        const Extent& ext = extents_[ext_idx];
+        if (ext_idx != last_notified_idx_) {
+            last_notified_idx_ = ext_idx;
+            if (ext.has_discord) discord::note_archive(ext.path);
+            if (ext.sets_werehog) gxgl::set_werehog(ext.werehog_val, ext.stage_tag);
+        }
+        if (ram_budget_ == 0) ram_budget_ = detect_ram_cache_budget();
+        constexpr uint64_t kMaxCacheableFile = 128ULL * 1024u * 1024u;
+        if (ext.size > 0 && ext.size <= kMaxCacheableFile && ext.size <= ram_budget_) {
+            auto it = ram_cache_.find(ext_idx);
+            if (it == ram_cache_.end()) {
+                const int fd = open_fd(ext_idx);
+                if (fd < 0) return false;
+                while (ram_used_ + ext.size > ram_budget_ && !ram_cache_.empty()) {
+                    auto victim = ram_cache_.begin();
+                    for (auto cur = ram_cache_.begin(); cur != ram_cache_.end(); ++cur)
+                        if (cur->second.used < victim->second.used) victim = cur;
+                    ram_used_ -= victim->second.data.size();
+                    ram_cache_.erase(victim);
+                }
+                RamEntry entry;
+                entry.data.resize(size_t(ext.size));
+                size_t got = 0;
+                while (got < entry.data.size()) {
+                    const ssize_t r = ::pread(fd, entry.data.data() + got, entry.data.size() - got, off_t(got));
+                    if (r <= 0) break;
+                    got += size_t(r);
+                }
+                entry.used = ++ram_tick_;
+                ram_used_ += entry.data.size();
+                it = ram_cache_.emplace(ext_idx, std::move(entry)).first;
+            } else {
+                it->second.used = ++ram_tick_;
+            }
+            const auto& buf = it->second.data;
+            if (rel_off < buf.size()) {
+                const size_t avail = std::min<size_t>(len, buf.size() - size_t(rel_off));
+                std::memcpy(dst, buf.data() + rel_off, avail);
+                if (avail < len) std::memset(dst + avail, 0, len - avail);
+            } else {
+                std::memset(dst, 0, len);
+            }
+            return true;
+        }
+        const int fd = open_fd(ext_idx);
+        if (fd < 0) return false;
+        size_t got = 0;
+        while (got < len) {
+            const ssize_t r = ::pread(fd, dst + got, len - got, off_t(rel_off + got));
+            if (r <= 0) break;
+            got += size_t(r);
+        }
+        if (got < len) std::memset(dst + got, 0, len - got);
+        return true;
     }
 
     struct OpenSlot {
-        std::string path;
-        std::ifstream stream;
-        std::vector<char> buf;
+        size_t ext_idx = SIZE_MAX;
+        int fd = -1;
+        uint64_t used = 0;
+    };
+    struct RamEntry {
+        std::vector<uint8_t> data;
         uint64_t used = 0;
     };
 
@@ -210,6 +332,12 @@ private:
     std::vector<Extent> extents_;
     std::array<OpenSlot, 32> open_cache_{};
     uint64_t open_tick_ = 0;
+    std::unordered_map<size_t, RamEntry> ram_cache_;
+    size_t ram_used_ = 0;
+    size_t ram_budget_ = 0;
+    uint64_t ram_tick_ = 0;
+    size_t last_extent_idx_ = SIZE_MAX;
+    size_t last_notified_idx_ = SIZE_MAX;
 };
 
 Disc g_disc;
@@ -306,6 +434,7 @@ struct EsDevice : Device {
 // NAND: /dev/fs and files opened by path, backed by a host directory
 
 fs::path g_nand_root;
+std::unordered_map<std::string, std::vector<std::string>> g_dir_cache;
 
 fs::path host_path(const std::string& nand_path) {
     std::string rel = nand_path;
@@ -382,6 +511,7 @@ struct FsDevice : Device {
                     fs::create_directories(p.parent_path(), ec);
                     std::ofstream(p, std::ios::binary);
                 }
+                g_dir_cache.clear();
                 return IPC_OK;
             }
             case 0x05:  // SetAttr
@@ -403,6 +533,7 @@ struct FsDevice : Device {
                 const fs::path p = host_path(read_cstr(mem, in, 64u));
                 if (!fs::exists(p)) return FS_ENOENT;
                 fs::remove_all(p, ec);
+                g_dir_cache.clear();
                 return IPC_OK;
             }
             case 0x08: {  // Rename: old[64], new[64]
@@ -412,6 +543,7 @@ struct FsDevice : Device {
                 fs::create_directories(to.parent_path(), ec);
                 fs::remove_all(to, ec);
                 fs::rename(from, to, ec);
+                g_dir_cache.clear();
                 return ec ? FS_ENOENT : IPC_OK;
             }
             default:
@@ -422,10 +554,16 @@ struct FsDevice : Device {
     int32_t ioctlv(WiiMemory& mem, uint32_t cmd, uint32_t nin, uint32_t nio, const std::vector<Vec>& v) override {
         if (cmd == 0x04 && !v.empty()) {  // ReadDir: [path, (maxcount)] [(names), count]
             const fs::path p = host_path(read_cstr(mem, v[0].addr, 64u));
-            if (!fs::is_directory(p)) return FS_ENOENT;
-            std::vector<std::string> names;
-            for (const auto& e : fs::directory_iterator(p)) names.push_back(e.path().filename().string());
-            std::sort(names.begin(), names.end());
+            const std::string key = p.generic_string();
+            auto it = g_dir_cache.find(key);
+            if (it == g_dir_cache.end()) {
+                if (!fs::is_directory(p)) return FS_ENOENT;
+                std::vector<std::string> sorted;
+                for (const auto& e : fs::directory_iterator(p)) sorted.push_back(e.path().filename().string());
+                std::sort(sorted.begin(), sorted.end());
+                it = g_dir_cache.emplace(key, std::move(sorted)).first;
+            }
+            const std::vector<std::string>& names = it->second;
             if (nin == 1 && nio == 1) {
                 mem.write32(v[1].addr, static_cast<uint32_t>(names.size()));
             } else if (v.size() >= 4) {
@@ -553,6 +691,19 @@ int32_t process(WiiMemory& mem, uint32_t req) {
     }
 }
 
+void ios_async_reply_irq(PPCContext& ictx, WiiMemory& m, uint64_t arg) {
+    const uint32_t req = static_cast<uint32_t>(arg);
+    const uint32_t cb = m.read32(req + 32u);
+    if (cb) {
+        ictx.r[3] = m.read32(req + 4u);
+        ictx.r[4] = m.read32(req + 36u);
+        swa_call(ictx, m, cb);
+    }
+    ictx.r[3] = m.read32(kIpcHeapAddr);
+    ictx.r[4] = req;
+    swa_call(ictx, m, kIosFree);
+}
+
 // __ios_Ipc2(req, cb): cb == 0 means synchronous (caller frees req), otherwise the reply
 // handler calls req->cb(result, req->cbArg) in interrupt context and frees req.
 void hle_ios_ipc2(PPCContext& ctx, WiiMemory& mem) {
@@ -581,17 +732,7 @@ void hle_ios_ipc2(PPCContext& ctx, WiiMemory& mem) {
         swa_call(fctx, mem, kIosFree);
         return;
     }
-    sched_post_interrupt([req](PPCContext& ictx, WiiMemory& m) {
-        const uint32_t cb = m.read32(req + 32u);
-        if (cb) {
-            ictx.r[3] = m.read32(req + 4u);
-            ictx.r[4] = m.read32(req + 36u);
-            swa_call(ictx, m, cb);
-        }
-        ictx.r[3] = m.read32(kIpcHeapAddr);
-        ictx.r[4] = req;
-        swa_call(ictx, m, kIosFree);
-    });
+    sched_post_interrupt(&ios_async_reply_irq, uint64_t(req));
     ctx.r[3] = static_cast<uint32_t>(IPC_OK);
 }
 

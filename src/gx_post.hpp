@@ -25,8 +25,16 @@ bool needs_depth(const gfx::GfxConfig& cfg);
 void present(unsigned src_tex, int efb_w, int efb_h, const SceneDepth& depth, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
              const gfx::GfxConfig& cfg, float time_sec = 0.0f, bool is_night = false);
 
-/// Alpha-blends the separated 2D HUD/UI layer on top of FBO 0 after all 3D post-effects.
-void composite_hud(unsigned hud_tex, int efb_w, int efb_h, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh);
+/// Sharp Lanczos2 downsample + CAS + optional Frame Gen capture for 2D-only frames (menus, title, caution).
+void present_2d(unsigned src_tex, int efb_w, int efb_h, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
+                const gfx::GfxConfig& cfg);
+
+/// Resets Frame Gen & TAA temporal history (call on scene cuts, 2D<->3D transitions, or viewport resizes).
+void reset_fg_history();
+
+/// Alpha-blends the separated 2D HUD/UI layer on top of FBO 0 after all 3D post-effects (with optional CAS).
+void composite_hud(unsigned hud_tex, int efb_w, int efb_h, int sx, int sy, int sw, int sh, int vx, int vy, int vw, int vh,
+                   int sharpness = 0);
 
 /// When Frame Generation is active and a previous frame is available, draws the Optical Flow
 /// interpolated intermediate frame (t = 0.5) to FBO 0 in (vx, vy, vw, vh) and returns true.

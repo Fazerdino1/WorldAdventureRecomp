@@ -215,10 +215,9 @@ struct Voice {
 void dsp_frame(WiiMemory& mem) {
     std::array<int32_t, kSamplesPerFrame> mix_l{};
     std::array<int32_t, kSamplesPerFrame> mix_r{};
-    const gfx::GfxConfig acfg = gfx::get();
-    const int32_t master_q = std::clamp(acfg.vol_master, 0, 100);
-    const int32_t music_q = std::clamp(acfg.vol_music, 0, 100);
-    const int32_t sfx_q = std::clamp(acfg.vol_sfx, 0, 100);
+    const int32_t master_q = std::clamp(gfx::vol_master_atomic(), 0, 100);
+    const int32_t music_q = std::clamp(gfx::vol_music_atomic(), 0, 100);
+    const int32_t sfx_q = std::clamp(gfx::vol_sfx_atomic(), 0, 100);
     for (uint32_t v = 0; v < kNumVoices; ++v) {
         const uint32_t pb = kPBArray + v * kPBSize;
         if (mem.read16(pb + PB_RUNNING) != 1) continue;
@@ -271,12 +270,16 @@ void dsp_frame(WiiMemory& mem) {
     audio_push(out.data(), uint32_t(out.size()));
 }
 
+void ax_dsp_resume_irq(PPCContext& ictx, WiiMemory& m, uint64_t) {
+    swa_call(ictx, m, kAXDSPResumeCallback);
+}
+
 // __AXOutNewFrame: the lifted code syncs PBs and sends the command list; the "DSP" then renders
 // the frame here and reports completion through the task's resume callback.
 void hle_ax_out_new_frame(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_new_frame(ctx, mem);
     dsp_frame(mem);
-    sched_post_interrupt([](PPCContext& ictx, WiiMemory& m) { swa_call(ictx, m, kAXDSPResumeCallback); });
+    sched_post_interrupt(&ax_dsp_resume_irq, 0);
 }
 
 }  // namespace

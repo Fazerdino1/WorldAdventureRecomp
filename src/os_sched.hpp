@@ -14,6 +14,7 @@ namespace swa {
 /// single place where the Wii OS saves/loads thread contexts. The SDK's run queues, wait queues
 /// and priorities stay in guest memory and are handled by the lifted code.
 using InterruptHandler = std::function<void(PPCContext&, WiiMemory&)>;
+using InterruptFn = void (*)(PPCContext&, WiiMemory&, uint64_t);
 
 void sched_register_hle();
 /// Binds the calling host thread to the guest thread currently in *0x800000E4.
@@ -21,6 +22,7 @@ void sched_adopt_current_thread(WiiMemory& mem);
 /// Delivers due interrupts if the guest has external interrupts enabled (MSR[EE]).
 void sched_poll(PPCContext& ctx, WiiMemory& mem);
 /// Queues an interrupt-context handler (e.g. an IOS reply) for the next delivery point.
+void sched_post_interrupt(InterruptFn fn, uint64_t arg = 0);
 void sched_post_interrupt(InterruptHandler handler);
 bool sched_in_interrupt();
 /// Called at scheduler sync points (idle waits, interrupt polls), e.g. to drain the GX FIFO.

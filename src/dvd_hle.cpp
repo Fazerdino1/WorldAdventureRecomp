@@ -72,35 +72,60 @@ bool DvdFst::load(const std::string& data_dir) {
 }
 
 int32_t DvdFst::path_to_entrynum(const std::string& path, int32_t current_dir) const {
-    std::string work = path;
-    std::replace(work.begin(), work.end(), '\\', '/');
-    if ((work.empty() || work[0] != '/') &&
-        current_dir > 0 && static_cast<size_t>(current_dir) < entries_.size()) {
-        work = entries_[current_dir].full_path + "/" + work;
-    }
-    std::vector<std::string> parts;
-    size_t pos = 0;
-    while (pos < work.size()) {
-        const size_t slash = work.find('/', pos);
-        const size_t end = (slash == std::string::npos) ? work.size() : slash;
-        if (end > pos) {
-            const std::string seg = work.substr(pos, end - pos);
-            if (seg == "..") {
-                if (!parts.empty()) parts.pop_back();
-            } else if (seg != ".") {
-                parts.push_back(seg);
+    struct Slice {
+        const char* ptr;
+        size_t len;
+    };
+    Slice stack_segs[64];
+    std::vector<Slice> heap_segs;
+    size_t count = 0;
+    auto push_seg = [&](const char* p, size_t len) {
+        if (len == 0 || (len == 1 && p[0] == '.')) return;
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            if (count > 0) {
+                --count;
+                if (!heap_segs.empty()) heap_segs.pop_back();
             }
+            return;
         }
-        if (slash == std::string::npos) break;
-        pos = slash + 1;
+        if (heap_segs.empty() && count < 64) {
+            stack_segs[count++] = Slice{p, len};
+        } else {
+            if (heap_segs.empty()) heap_segs.assign(stack_segs, stack_segs + count);
+            heap_segs.push_back(Slice{p, len});
+            ++count;
+        }
+    };
+    auto scan_path = [&](const std::string& s) {
+        size_t pos = 0;
+        const size_t n = s.size();
+        while (pos < n) {
+            while (pos < n && (s[pos] == '/' || s[pos] == '\\')) ++pos;
+            if (pos >= n) break;
+            size_t end = pos;
+            while (end < n && s[end] != '/' && s[end] != '\\') ++end;
+            push_seg(s.data() + pos, end - pos);
+            pos = end;
+        }
+    };
+    const bool is_abs = !path.empty() && (path[0] == '/' || path[0] == '\\');
+    if (!is_abs && current_dir > 0 && static_cast<size_t>(current_dir) < entries_.size()) {
+        scan_path(entries_[current_dir].full_path);
     }
-    if (parts.empty()) return 0;
+    scan_path(path);
+    if (count == 0) return 0;
+    const Slice* segs = heap_segs.empty() ? stack_segs : heap_segs.data();
+    size_t total = count;
+    for (size_t i = 0; i < count; ++i) total += segs[i].len;
     std::string norm;
-    for (const auto& p : parts) {
+    norm.reserve(total);
+    for (size_t i = 0; i < count; ++i) {
         norm.push_back('/');
-        norm += p;
+        for (size_t j = 0; j < segs[i].len; ++j) {
+            norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(segs[i].ptr[j]))));
+        }
     }
-    auto it = path_map_.find(to_lower(norm));
+    auto it = path_map_.find(norm);
     return (it != path_map_.end()) ? it->second : -1;
 }
 

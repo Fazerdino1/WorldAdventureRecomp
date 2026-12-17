@@ -162,19 +162,19 @@ struct L10n {
 const L10n kL10n[kLangTotal] = {
     // 0: EN
     {"INSTALLER", "INSTALLING", "BETA • DEBUG", "ATTENTION",
-     "This is an early BETA release of Sonic Unleashed Wii Recompiled.",
+     "This is an early BETA release of Sonic Unleashed (Wii) Recompiled.",
      "Some features, effects, or scenes may not work properly yet.",
      "Debug tools (F1 Graphics, F2 Freecam, log.txt) remain enabled.",
      "Continue", "Quit",
      "Select a language", "Next", "Back",
-     "Select your Sonic Unleashed Wii disc image (PAL - RSVP8P).",
+     "Select your Sonic Unleashed disc image (PAL - RSVP8P).",
      "Accepted formats: .iso or .rvz (auto-converted to .iso)",
      "No disc image selected — click below or drag & drop a file",
      "Valid PAL disc (.iso): Sonic Unleashed (RSVP8P)",
      "Valid PAL disc (.rvz): Sonic Unleashed (RSVP8P) — auto-convert",
      "Select .ISO / .RVZ", "?",
      "HELP",
-     "Only the exact Sonic Unleashed Wii PAL disc (ID: RSVP8P) is accepted.",
+     "Only the exact Sonic Unleashed PAL disc (ID: RSVP8P) is accepted.",
      "Supported formats are uncompressed .iso or compressed .rvz.",
      "An .rvz file is automatically converted to .iso before extraction.",
      "Click anywhere or press Esc to close.",
@@ -187,36 +187,36 @@ const L10n kL10n[kLangTotal] = {
      "Extracting game partition (ISO -> DATA)...", "Verifying SHA-256 integrity...",
      "Finalizing installation...", "Cancel",
      "Installation complete!", "This project is brought to you by:",
-     "Sonic Unleashed Wii Recompiled • Based on Sonic Unleashed (Wii PAL)",
+     "Sonic Unleashed (Wii) Recompiled • Based on Sonic Unleashed (PAL)",
      "F1 / L3+R3: Graphics Settings   •   F2: Freecam",
      "Launch Game",
      "Select", "Accept", "Back", "Quit", "Cancel",
      "Selected file does not exist.",
-     "Unsupported format. Only .iso or .rvz (Sonic Unleashed Wii PAL) is accepted.",
+     "Unsupported format. Only .iso or .rvz (Sonic Unleashed PAL) is accepted.",
      "Cannot open the selected file.", "File is too small or corrupted.",
-     "Invalid ISO! Only Sonic Unleashed Wii PAL (ID: RSVP8P) is accepted.",
-     "Invalid RVZ! Only Sonic Unleashed Wii PAL (ID: RSVP8P) is accepted.",
+     "Invalid ISO! Only Sonic Unleashed PAL (ID: RSVP8P) is accepted.",
+     "Invalid RVZ! Only Sonic Unleashed PAL (ID: RSVP8P) is accepted.",
      "tools/nodtool not found!", "Installation cancelled.",
      "Failed to convert .rvz to .iso.", "Failed to extract ISO.",
      "DATA partition not found inside ISO.",
-     "SHA-256 mismatch! Disc image does not match Sonic Unleashed Wii PAL.",
+     "SHA-256 mismatch! Disc image does not match Sonic Unleashed PAL.",
      "Failed to copy extracted files to DATA."},
 
     // 1: JA
     {"インストーラー", "インストール中", "BETA • DEBUG", "注意",
-     "これは Sonic Unleashed Wii Recompiled のベータ版です。",
+     "これは Sonic Unleashed (Wii) Recompiled のベータ版です。",
      "一部の機能や演出が正常に動作しない場合があります。",
      "デバッグ機能（F1設定、F2フリーカメラ、log.txt）が有効です。",
      "続ける", "終了",
      "言語設定", "次へ", "戻る",
-     "Sonic Unleashed Wii（PAL版・RSVP8P）のディスクを選択してください。",
+     "Sonic Unleashed（PAL版・RSVP8P）のディスクを選択してください。",
      "対応形式：.iso または .rvz（.rvz は自動的に .iso へ変換されます）",
      "ファイル未選択 — 下のボタンまたはドラッグ＆ドロップで選択",
      "有効な PAL ディスク (.iso)：Sonic Unleashed (RSVP8P)",
      "有効な PAL ディスク (.rvz)：Sonic Unleashed (RSVP8P) — 自動変換",
      ".ISO / .RVZ を選択", "?",
      "ヘルプ",
-     "Sonic Unleashed Wii PAL版（ID: RSVP8P）のみ対応しています。",
+     "Sonic Unleashed PAL版（ID: RSVP8P）のみ対応しています。",
      "対応形式は .iso または .rvz のみです。",
      ".rvz ファイルは展開前に自動的に .iso へ変換されます。",
      "クリックまたは Esc キーで閉じます。",
@@ -229,15 +229,15 @@ const L10n kL10n[kLangTotal] = {
      "ゲームデータを展開中 (ISO -> DATA)...", "SHA-256 を検証中...",
      "インストールを完了中...", "キャンセル",
      "インストールが完了しました！", "制作・提供：",
-     "Sonic Unleashed Wii Recompiled • Sonic Unleashed (Wii PAL)",
+     "Sonic Unleashed (Wii) Recompiled • Sonic Unleashed (PAL)",
      "F1 / L3+R3: グラフィック設定   •   F2: フリーカメラ",
      "ゲームを起動",
      "選択", "決定", "戻る", "終了", "キャンセル",
      "選択されたファイルが見つかりません。",
      "非対応の形式です。.iso または .rvz のみ対応しています。",
      "ファイルを開けません。", "ファイルが小さすぎるか破損しています。",
-     "無効な ISO です。Sonic Unleashed Wii PAL (RSVP8P) のみ対応しています。",
-     "無効な RVZ です。Sonic Unleashed Wii PAL (RSVP8P) のみ対応しています。",
+     "無効な ISO です。Sonic Unleashed PAL (RSVP8P) のみ対応しています。",
+     "無効な RVZ です。Sonic Unleashed PAL (RSVP8P) のみ対応しています。",
      "tools/nodtool が見つかりません。", "インストールがキャンセルされました。",
      "RVZ から ISO への変換に失敗しました。", "ISO の展開に失敗しました。",
      "ISO 内に DATA パーティションが見つかりません。",
@@ -246,19 +246,19 @@ const L10n kL10n[kLangTotal] = {
 
     // 2: DE
     {"INSTALLER", "INSTALLATION", "BETA • DEBUG", "ACHTUNG",
-     "Dies ist eine frühe BETA-Version von Sonic Unleashed Wii Recompiled.",
+     "Dies ist eine frühe BETA-Version von Sonic Unleashed (Wii) Recompiled.",
      "Einige Funktionen oder Szenen funktionieren möglicherweise noch nicht.",
      "Debug-Werkzeuge (F1 Grafik, F2 Freecam, log.txt) sind noch aktiv.",
      "Weiter", "Beenden",
      "Spracheinstellungen", "Weiter", "Zurück",
-     "Wählen Sie Ihr Sonic Unleashed Wii-Abbild (PAL - RSVP8P).",
+     "Wählen Sie Ihr Sonic Unleashed-Abbild (PAL - RSVP8P).",
      "Unterstützte Formate: .iso oder .rvz (automatische Konvertierung)",
      "Keine Datei gewählt — unten klicken oder per Drag & Drop einfügen",
      "Gültiges PAL-Abbild (.iso): Sonic Unleashed (RSVP8P)",
      "Gültiges PAL-Abbild (.rvz): Sonic Unleashed (RSVP8P) — Auto-Konvert.",
      ".ISO / .RVZ wählen", "?",
      "HILFE",
-     "Nur die exakte Sonic Unleashed Wii PAL-Disc (ID: RSVP8P) wird akzeptiert.",
+     "Nur die exakte Sonic Unleashed PAL-Disc (ID: RSVP8P) wird akzeptiert.",
      "Unterstützte Formate sind .iso oder komprimiertes .rvz.",
      "Eine .rvz-Datei wird vor dem Entpacken automatisch in .iso konvertiert.",
      "Zum Schließen klicken oder Esc drücken.",
@@ -271,36 +271,36 @@ const L10n kL10n[kLangTotal] = {
      "Entpacke Spieldaten (ISO -> DATA)...", "Prüfe SHA-256-Prüfsumme...",
      "Installation wird abgeschlossen...", "Abbrechen",
      "Installation abgeschlossen!", "Dieses Projekt wird präsentiert von:",
-     "Sonic Unleashed Wii Recompiled • Sonic Unleashed (Wii PAL)",
+     "Sonic Unleashed (Wii) Recompiled • Sonic Unleashed (PAL)",
      "F1 / L3+R3: Grafikeinstellungen   •   F2: Freecam",
      "Spiel starten",
      "Wählen", "Akzeptieren", "Zurück", "Beenden", "Abbrechen",
      "Die ausgewählte Datei existiert nicht.",
      "Nicht unterstütztes Format. Nur .iso oder .rvz (PAL) wird akzeptiert.",
      "Datei konnte nicht geöffnet werden.", "Datei zu klein oder beschädigt.",
-     "Ungültige ISO! Nur Sonic Unleashed Wii PAL (RSVP8P) wird akzeptiert.",
-     "Ungültige RVZ! Nur Sonic Unleashed Wii PAL (RSVP8P) wird akzeptiert.",
+     "Ungültige ISO! Nur Sonic Unleashed PAL (RSVP8P) wird akzeptiert.",
+     "Ungültige RVZ! Nur Sonic Unleashed PAL (RSVP8P) wird akzeptiert.",
      "tools/nodtool nicht gefunden!", "Installation abgebrochen.",
      "Konvertierung von RVZ zu ISO fehlgeschlagen.", "ISO-Entpacken fehlgeschlagen.",
      "DATA-Partition nicht in der ISO gefunden.",
-     "SHA-256 ungültig! Abbild stimmt nicht mit Sonic Unleashed Wii PAL überein.",
+     "SHA-256 ungültig! Abbild stimmt nicht mit Sonic Unleashed PAL überein.",
      "Fehler beim Kopieren in den DATA-Ordner."},
 
     // 3: IT
     {"INSTALLER", "INSTALLAZIONE", "BETA • DEBUG", "ATTENZIONE",
-     "Questa è una versione BETA preliminare di Sonic Unleashed Wii Recompiled.",
+     "Questa è una versione BETA preliminare di Sonic Unleashed (Wii) Recompiled.",
      "Alcuni elementi o scene potrebbero non funzionare correttamente.",
      "Gli strumenti di debug (F1 Grafica, F2 Freecam, log.txt) sono attivi.",
      "Continua", "Esci",
      "Impostazioni lingua", "Avanti", "Indietro",
-     "Seleziona l'immagine disco di Sonic Unleashed Wii (PAL - RSVP8P).",
+     "Seleziona l'immagine disco di Sonic Unleashed (PAL - RSVP8P).",
      "Formati accettati: .iso o .rvz (conversione automatica in .iso)",
      "Nessun file selezionato — clicca sotto o trascina qui il file",
      "Disco PAL valido (.iso): Sonic Unleashed (RSVP8P)",
      "Disco PAL valido (.rvz): Sonic Unleashed (RSVP8P) — conv. auto",
      "Seleziona .ISO / .RVZ", "?",
      "AIUTO",
-     "È accettato solo il disco esatto di Sonic Unleashed Wii PAL (ID: RSVP8P).",
+     "È accettato solo il disco esatto di Sonic Unleashed PAL (ID: RSVP8P).",
      "I formati supportati sono .iso oppure .rvz.",
      "Se selezioni un file .rvz, verrà convertito automaticamente in .iso.",
      "Clicca o premi Esc per chiudere.",
@@ -313,36 +313,36 @@ const L10n kL10n[kLangTotal] = {
      "Estrazione dei file (ISO -> DATA)...", "Verifica integrità SHA-256...",
      "Completamento dell'installazione...", "Annulla",
      "Installazione completata!", "Questo progetto è realizzato da:",
-     "Sonic Unleashed Wii Recompiled • Sonic Unleashed (Wii PAL)",
+     "Sonic Unleashed (Wii) Recompiled • Sonic Unleashed (PAL)",
      "F1 / L3+R3: Impostazioni grafiche   •   F2: Freecam",
      "Avvia gioco",
      "Scegli", "Accetta", "Indietro", "Esci", "Annulla",
      "Il file selezionato non esiste.",
      "Formato non supportato. Solo .iso o .rvz (PAL) è accettato.",
      "Impossibile aprire il file.", "File troppo piccolo o danneggiato.",
-     "ISO non valida! È accettato solo Sonic Unleashed Wii PAL (RSVP8P).",
-     "RVZ non valido! È accettato solo Sonic Unleashed Wii PAL (RSVP8P).",
+     "ISO non valida! È accettato solo Sonic Unleashed PAL (RSVP8P).",
+     "RVZ non valido! È accettato solo Sonic Unleashed PAL (RSVP8P).",
      "tools/nodtool non trovato!", "Installazione annullata.",
      "Conversione RVZ -> ISO non riuscita.", "Estrazione ISO non riuscita.",
      "Partizione DATA non trovata nell'ISO.",
-     "Checksum SHA-256 non valido! Non corrisponde a Sonic Unleashed Wii PAL.",
+     "Checksum SHA-256 non valido! Non corrisponde a Sonic Unleashed PAL.",
      "Errore durante la copia finale in DATA."},
 
     // 4: FR
     {"INSTALLATEUR", "INSTALLATION", "BÊTA • DEBUG", "ATTENTION",
-     "Ceci est une version BÊTA de Sonic Unleashed Wii Recompiled.",
+     "Ceci est une version BÊTA de Sonic Unleashed (Wii) Recompiled.",
      "Certains éléments peuvent ne pas fonctionner correctement.",
      "Des outils de debug (F1 Graphismes, F2 Freecam, log.txt) sont encore actifs.",
      "Continuer", "Quitter",
      "Paramètres Langue", "Suivant", "Retour",
-     "Sélectionnez votre image disque Sonic Unleashed Wii (PAL - RSVP8P).",
+     "Sélectionnez votre image disque Sonic Unleashed (PAL - RSVP8P).",
      "Formats acceptés : .iso ou .rvz (conversion automatique en .iso)",
      "Aucun fichier sélectionné — cliquez ci-dessous ou glissez-déposez ici",
      "Disque PAL valide (.iso) : Sonic Unleashed (RSVP8P)",
      "Disque PAL valide (.rvz) : Sonic Unleashed (RSVP8P) — conversion auto",
      "Choisir .ISO / .RVZ", "?",
      "AIDE",
-     "Seul le disque exact Sonic Unleashed Wii PAL (ID : RSVP8P) est accepté.",
+     "Seul le disque exact Sonic Unleashed PAL (ID : RSVP8P) est accepté.",
      "Les formats supportés sont .iso ou .rvz uniquement.",
      "Un fichier .rvz est automatiquement converti en .iso avant l'extraction.",
      "Cliquez n'importe où ou appuyez sur Échap pour fermer.",
@@ -355,15 +355,15 @@ const L10n kL10n[kLangTotal] = {
      "Extraction des fichiers du jeu (ISO -> DATA)...", "Vérification SHA-256...",
      "Finalisation de l'installation...", "Annuler",
      "Installation terminée !", "Ce projet vous est présenté par :",
-     "Équipe Sonic Unleashed Wii Recompiled • Sonic Unleashed (Wii PAL)",
+     "Équipe Sonic Unleashed (Wii) Recompiled • Sonic Unleashed (PAL)",
      "F1 / L3+R3 : Paramètres graphiques   •   F2 : Freecam",
      "Lancer le jeu",
      "Choisir", "Accepter", "Retour", "Quitter", "Annuler",
      "Le fichier sélectionné est introuvable.",
-     "Format non supporté. Seuls .iso ou .rvz (Wii PAL) sont acceptés.",
+     "Format non supporté. Seuls .iso ou .rvz (PAL) sont acceptés.",
      "Impossible d'ouvrir le fichier sélectionné.", "Fichier trop petit ou corrompu.",
-     "ISO invalide ! Seul Sonic Unleashed Wii PAL (RSVP8P) est accepté.",
-     "RVZ invalide ! Seul Sonic Unleashed Wii PAL (RSVP8P) est accepté.",
+     "ISO invalide ! Seul Sonic Unleashed PAL (RSVP8P) est accepté.",
+     "RVZ invalide ! Seul Sonic Unleashed PAL (RSVP8P) est accepté.",
      "Outil tools/nodtool introuvable !", "Installation annulée.",
      "Échec de la conversion RVZ -> ISO.", "Échec de l'extraction de l'ISO.",
      "Partition DATA introuvable dans l'ISO.",
@@ -372,19 +372,19 @@ const L10n kL10n[kLangTotal] = {
 
     // 5: ES
     {"INSTALADOR", "INSTALANDO", "BETA • DEBUG", "ATENCIÓN",
-     "Esta es una versión BETA de Sonic Unleashed Wii Recompiled.",
+     "Esta es una versión BETA de Sonic Unleashed (Wii) Recompiled.",
      "Algunos elementos pueden no funcionar correctamente todavía.",
      "Herramientas de debug (F1 Gráficos, F2 Freecam, log.txt) siguen activas.",
      "Continuar", "Salir",
      "Ajustes de idioma", "Siguiente", "Atrás",
-     "Selecciona tu imagen de disco de Sonic Unleashed Wii (PAL - RSVP8P).",
+     "Selecciona tu imagen de disco de Sonic Unleashed (PAL - RSVP8P).",
      "Formatos aceptados: .iso o .rvz (conversión automática a .iso)",
      "Ningún archivo seleccionado — haz clic abajo o arrastra el archivo aquí",
      "Disco PAL válido (.iso): Sonic Unleashed (RSVP8P)",
      "Disco PAL válido (.rvz): Sonic Unleashed (RSVP8P) — conversión auto",
      "Seleccionar .ISO / .RVZ", "?",
      "AYUDA",
-     "Solo se acepta el disco exacto de Sonic Unleashed Wii PAL (ID: RSVP8P).",
+     "Solo se acepta el disco exacto de Sonic Unleashed PAL (ID: RSVP8P).",
      "Los formatos compatibles son .iso o .rvz.",
      "Si eliges un archivo .rvz, se convertirá automáticamente a .iso.",
      "Haz clic o pulsa Esc para cerrar.",
@@ -397,19 +397,19 @@ const L10n kL10n[kLangTotal] = {
      "Extrayendo archivos del juego (ISO -> DATA)...", "Verificando SHA-256...",
      "Finalizando instalación...", "Cancelar",
      "¡Instalación completada!", "Este proyecto te lo presenta:",
-     "Equipo Sonic Unleashed Wii Recompiled • Sonic Unleashed (Wii PAL)",
+     "Equipo Sonic Unleashed (Wii) Recompiled • Sonic Unleashed (PAL)",
      "F1 / L3+R3: Ajustes gráficos   •   F2: Freecam",
      "Iniciar juego",
      "Elegir", "Aceptar", "Atrás", "Salir", "Cancelar",
      "El archivo seleccionado no existe.",
      "Formato no compatible. Solo se acepta .iso o .rvz (PAL).",
      "No se puede abrir el archivo.", "Archivo demasiado pequeño o dañado.",
-     "¡ISO no válida! Solo se acepta Sonic Unleashed Wii PAL (RSVP8P).",
-     "¡RVZ no válido! Solo se acepta Sonic Unleashed Wii PAL (RSVP8P).",
+     "¡ISO no válida! Solo se acepta Sonic Unleashed PAL (RSVP8P).",
+     "¡RVZ no válido! Solo se acepta Sonic Unleashed PAL (RSVP8P).",
      "¡No se encontró tools/nodtool!", "Instalación cancelada.",
      "Error al convertir RVZ a ISO.", "Error al extraer la ISO.",
      "No se encontró la partición DATA en la ISO.",
-     "¡Checksum SHA-256 no válido! No coincide con Sonic Unleashed Wii PAL.",
+     "¡Checksum SHA-256 no válido! No coincide con Sonic Unleashed PAL.",
      "Error al copiar los archivos finales a DATA."},
 };
 
@@ -549,7 +549,7 @@ std::string open_file_dialog() {
     wchar_t file_buf[MAX_PATH * 2]{};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    ofn.lpstrFilter = L"Wii Disc Image (*.iso;*.rvz)\0*.iso;*.rvz\0ISO (*.iso)\0*.iso\0RVZ (*.rvz)\0*.rvz\0";
+    ofn.lpstrFilter = L"Disc Image (*.iso;*.rvz)\0*.iso;*.rvz\0ISO (*.iso)\0*.iso\0RVZ (*.rvz)\0*.rvz\0";
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(wchar_t));
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
@@ -571,10 +571,10 @@ std::string open_file_dialog() {
         return out;
     };
     std::string r = run_pipe(
-        "zenity --file-selection --title='Sonic Unleashed Wii (RSVP8P)' "
-        "--file-filter='Wii Disc (*.iso *.rvz) | *.iso *.ISO *.rvz *.RVZ' 2>/dev/null");
+        "zenity --file-selection --title='Sonic Unleashed (RSVP8P)' "
+        "--file-filter='Disc Image (*.iso *.rvz) | *.iso *.ISO *.rvz *.RVZ' 2>/dev/null");
     if (!r.empty()) return r;
-    return run_pipe("kdialog --getopenfilename . '*.iso *.rvz|Wii Disc (*.iso, *.rvz)' 2>/dev/null");
+    return run_pipe("kdialog --getopenfilename . '*.iso *.rvz|Disc Image (*.iso, *.rvz)' 2>/dev/null");
 #endif
 }
 
@@ -584,7 +584,7 @@ fs::path find_nodtool() {
     const char* names[] = {"tools/nodtool.exe", "nodtool.exe", "../tools/nodtool.exe"};
 #else
     const char* names[] = {"tools/nodtool", "nodtool", "../tools/nodtool",
-                           "/opt/sonic-unleashed-wii-recompiled/tools/nodtool"};
+                           "/opt/sonic-unleashed-recompiled/tools/nodtool"};
 #endif
     for (const char* n : names) {
         fs::path p(n);
@@ -597,7 +597,7 @@ fs::path find_asset(const char* filename) {
     std::error_code ec;
     const std::string sub = std::string("assets/installer/") + filename;
     const std::string parent = std::string("../assets/installer/") + filename;
-    const std::string opt = std::string("/opt/sonic-unleashed-wii-recompiled/assets/installer/") + filename;
+    const std::string opt = std::string("/opt/sonic-unleashed-recompiled/assets/installer/") + filename;
     for (const std::string& cand : {sub, parent, opt}) {
         fs::path p(cand);
         if (fs::is_regular_file(p, ec)) return p;
@@ -662,7 +662,7 @@ int run_tool_monitored(const std::vector<std::string>& args, const std::atomic<b
 }
 
 // -----------------------------------------------------------------------------
-// Sonic Unleashed Wii Authentic GL 4.30 UI Renderer
+// Sonic Unleashed Authentic GL 4.30 UI Renderer
 // -----------------------------------------------------------------------------
 struct Tex2D {
     GLuint id = 0;
@@ -731,11 +731,11 @@ struct GlCtx {
     PFNGLREADPIXELSPROC ReadPixels = nullptr;
 
     GLuint prog_tex = 0;
-    GLuint prog_wii_bg = 0;
-    GLuint prog_wii_panel = 0;
-    GLuint prog_wii_btn = 0;
-    GLuint prog_wii_bar = 0;
-    GLuint prog_wii_circle = 0;
+    GLuint prog_ui_bg = 0;
+    GLuint prog_ui_panel = 0;
+    GLuint prog_ui_btn = 0;
+    GLuint prog_ui_bar = 0;
+    GLuint prog_ui_circle = 0;
     GLuint vao = 0;
     GLuint vbo = 0;
     GLuint white_tex = 0;
@@ -778,7 +778,7 @@ struct GlCtx {
         GL_SetAttribute(kSdlGlDoubleBuf, 1);
 
         const uint32_t flags = kSdlWindowOpengl | (hidden ? kSdlWindowHidden : (kSdlWindowShown | kSdlWindowResizable));
-        window = CreateWindow("Sonic Unleashed Wii Recompiled - Installer [BETA]", kSdlWindowPosCentered,
+        window = CreateWindow("Sonic Unleashed (Wii) Recompiled - Installer [BETA]", kSdlWindowPosCentered,
                               kSdlWindowPosCentered, 1280, 720, flags);
         if (!window) return false;
         gl_ctx = GL_CreateContext(window);
@@ -836,7 +836,7 @@ void main() {
     FragColor = texture(uTex, vUv) * vCol;
 })";
 
-        const char* fs_wii_bg = R"(#version 430 core
+        const char* fs_ui_bg = R"(#version 430 core
 in vec2 vUv;
 uniform float uTime;
 uniform vec2 uRes;
@@ -889,7 +889,7 @@ void main() {
     FragColor = vec4(col, 1.0);
 })";
 
-        const char* fs_wii_panel = R"(#version 430 core
+        const char* fs_ui_panel = R"(#version 430 core
 in vec2 vUv;
 uniform vec2 uSize;
 uniform float uStyle;
@@ -954,7 +954,7 @@ void main() {
     FragColor = vec4(col, clamp(alpha, 0.0, 0.98));
 })";
 
-        const char* fs_wii_btn = R"(#version 430 core
+        const char* fs_ui_btn = R"(#version 430 core
 in vec2 vUv;
 uniform vec2 uSize;
 uniform float uState;
@@ -1001,7 +1001,7 @@ void main() {
     FragColor = vec4(col, clamp(alpha, 0.0, 0.98));
 })";
 
-        const char* fs_wii_bar = R"(#version 430 core
+        const char* fs_ui_bar = R"(#version 430 core
 in vec2 vUv;
 uniform float uProg;
 uniform float uTime;
@@ -1031,7 +1031,7 @@ void main() {
     FragColor = vec4(col, mix(glow, 0.96, inside));
 })";
 
-        const char* fs_wii_circle = R"(#version 430 core
+        const char* fs_ui_circle = R"(#version 430 core
 in vec2 vUv;
 in vec4 vCol;
 out vec4 FragColor;
@@ -1043,11 +1043,11 @@ void main() {
 })";
 
         prog_tex = compile_prog(vs_common, fs_tex);
-        prog_wii_bg = compile_prog(vs_common, fs_wii_bg);
-        prog_wii_panel = compile_prog(vs_common, fs_wii_panel);
-        prog_wii_btn = compile_prog(vs_common, fs_wii_btn);
-        prog_wii_bar = compile_prog(vs_common, fs_wii_bar);
-        prog_wii_circle = compile_prog(vs_common, fs_wii_circle);
+        prog_ui_bg = compile_prog(vs_common, fs_ui_bg);
+        prog_ui_panel = compile_prog(vs_common, fs_ui_panel);
+        prog_ui_btn = compile_prog(vs_common, fs_ui_btn);
+        prog_ui_bar = compile_prog(vs_common, fs_ui_bar);
+        prog_ui_circle = compile_prog(vs_common, fs_ui_circle);
 
         GenVertexArrays(1, &vao);
         BindVertexArray(vao);
@@ -1074,7 +1074,7 @@ void main() {
         if (white_tex && DeleteTextures) DeleteTextures(1, &white_tex);
         if (vbo && DeleteBuffers) DeleteBuffers(1, &vbo);
         if (vao && DeleteVertexArrays) DeleteVertexArrays(1, &vao);
-        for (GLuint p : {prog_tex, prog_wii_bg, prog_wii_panel, prog_wii_btn, prog_wii_bar, prog_wii_circle}) {
+        for (GLuint p : {prog_tex, prog_ui_bg, prog_ui_panel, prog_ui_btn, prog_ui_bar, prog_ui_circle}) {
             if (p && DeleteProgram) DeleteProgram(p);
         }
         if (gl_ctx && GL_DeleteContext) GL_DeleteContext(gl_ctx);
@@ -1109,15 +1109,15 @@ void main() {
         submit_quad(prog_tex, x, y, w, h, r, g, b, a, dw, dh);
     }
 
-    void draw_wii_panel(float x, float y, float w, float h, float style, int dw, int dh) {
-        UseProgram(prog_wii_panel);
-        Uniform2f(GetUniformLocation(prog_wii_panel, "uSize"), w, h);
-        Uniform1f(GetUniformLocation(prog_wii_panel, "uStyle"), style);
-        submit_quad(prog_wii_panel, x, y, w, h, 1, 1, 1, 1, dw, dh);
+    void draw_ui_panel(float x, float y, float w, float h, float style, int dw, int dh) {
+        UseProgram(prog_ui_panel);
+        Uniform2f(GetUniformLocation(prog_ui_panel, "uSize"), w, h);
+        Uniform1f(GetUniformLocation(prog_ui_panel, "uStyle"), style);
+        submit_quad(prog_ui_panel, x, y, w, h, 1, 1, 1, 1, dw, dh);
     }
 
     void draw_circle(float cx, float cy, float r, float cr, float cg, float cb, float ca, int dw, int dh) {
-        submit_quad(prog_wii_circle, cx - r, cy - r, r * 2.0f, r * 2.0f, cr, cg, cb, ca, dw, dh);
+        submit_quad(prog_ui_circle, cx - r, cy - r, r * 2.0f, r * 2.0f, cr, cg, cb, ca, dw, dh);
     }
 
     Tex2D load_png(const fs::path& p) {
@@ -1399,12 +1399,12 @@ struct Rect {
     bool contains(float px, float py) const { return px >= x && px <= x + w && py >= y && py <= y + h; }
 };
 
-void draw_wii_btn(GlCtx& gl, FontRenderer& font, const Rect& rc, const std::string& label, bool selected, bool enabled,
+void draw_ui_btn(GlCtx& gl, FontRenderer& font, const Rect& rc, const std::string& label, bool selected, bool enabled,
                   int dw, int dh, bool centered = false) {
-    gl.UseProgram(gl.prog_wii_btn);
-    gl.Uniform2f(gl.GetUniformLocation(gl.prog_wii_btn, "uSize"), rc.w, rc.h);
-    gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_btn, "uState"), !enabled ? 2.0f : (selected ? 1.0f : 0.0f));
-    gl.submit_quad(gl.prog_wii_btn, rc.x, rc.y, rc.w, rc.h, 1, 1, 1, 1, dw, dh);
+    gl.UseProgram(gl.prog_ui_btn);
+    gl.Uniform2f(gl.GetUniformLocation(gl.prog_ui_btn, "uSize"), rc.w, rc.h);
+    gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_btn, "uState"), !enabled ? 2.0f : (selected ? 1.0f : 0.0f));
+    gl.submit_quad(gl.prog_ui_btn, rc.x, rc.y, rc.w, rc.h, 1, 1, 1, 1, dw, dh);
 
     const int px = 19;
     if (centered) {
@@ -1433,15 +1433,15 @@ void draw_wii_btn(GlCtx& gl, FontRenderer& font, const Rect& rc, const std::stri
     }
 }
 
-void draw_wii_prompt(GlCtx& gl, FontRenderer& font, float x, float y, const std::string& glyph, const std::string& txt,
+void draw_ui_prompt(GlCtx& gl, FontRenderer& font, float x, float y, const std::string& glyph, const std::string& txt,
                      int dw, int dh) {
     const float gw = font.measure(gl, glyph, 13);
     if (glyph.size() > 1) {
         const float pw = std::max(34.0f, gw + 14.0f);
-        gl.UseProgram(gl.prog_wii_btn);
-        gl.Uniform2f(gl.GetUniformLocation(gl.prog_wii_btn, "uSize"), pw, 24.0f);
-        gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_btn, "uState"), 0.0f);
-        gl.submit_quad(gl.prog_wii_btn, x, y, pw, 24.0f, 1, 1, 1, 1, dw, dh);
+        gl.UseProgram(gl.prog_ui_btn);
+        gl.Uniform2f(gl.GetUniformLocation(gl.prog_ui_btn, "uSize"), pw, 24.0f);
+        gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_btn, "uState"), 0.0f);
+        gl.submit_quad(gl.prog_ui_btn, x, y, pw, 24.0f, 1, 1, 1, 1, dw, dh);
         font.draw_text(gl, glyph, x + (pw - gw) * 0.5f, y + 5.0f, 13, 0.96f, 0.99f, 1.0f, 1.0f, dw, dh);
         font.draw_text(gl, txt, x + pw + 8.0f, y + 2.0f, 18, 0.96f, 0.99f, 1.0f, 1.0f, dw, dh);
     } else {
@@ -1642,9 +1642,9 @@ bool run(const std::string& target_data_dir) {
         gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         gl.Clear(GL_COLOR_BUFFER_BIT);
 
-        gl.UseProgram(gl.prog_wii_bg);
-        gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_bg, "uTime"), t_sec);
-        gl.submit_quad(gl.prog_wii_bg, 0, 0, float(dw), float(dh), 1, 1, 1, 1, dw, dh);
+        gl.UseProgram(gl.prog_ui_bg);
+        gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_bg, "uTime"), t_sec);
+        gl.submit_quad(gl.prog_ui_bg, 0, 0, float(dw), float(dh), 1, 1, 1, 1, dw, dh);
 
         const std::string hdr = (step == 4) ? tr.header_installing : tr.header_installer;
         const int hpx = 30;
@@ -1658,10 +1658,10 @@ bool run(const std::string& target_data_dir) {
         font.draw_text_ex(gl, hdr, hx, hy, hpx, 1.0f, 1.0f, 1.0f, 1.0f, dw, dh, true, 0.04f, 0.44f, 0.78f);
 
         const float bbw = 166.0f, bbh = 28.0f, bbx = dw - bbw - 20.0f, bby = 18.0f;
-        gl.UseProgram(gl.prog_wii_btn);
-        gl.Uniform2f(gl.GetUniformLocation(gl.prog_wii_btn, "uSize"), bbw, bbh);
-        gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_btn, "uState"), 0.0f);
-        gl.submit_quad(gl.prog_wii_btn, bbx, bby, bbw, bbh, 1, 1, 1, 1, dw, dh);
+        gl.UseProgram(gl.prog_ui_btn);
+        gl.Uniform2f(gl.GetUniformLocation(gl.prog_ui_btn, "uSize"), bbw, bbh);
+        gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_btn, "uState"), 0.0f);
+        gl.submit_quad(gl.prog_ui_btn, bbx, bby, bbw, bbh, 1, 1, 1, 1, dw, dh);
         float dot_a = 0.60f + 0.40f * std::sin(t_sec * 4.0f);
         gl.draw_circle(bbx + 16, bby + bbh * 0.5f, 4.5f, 1.0f, 0.72f, 0.16f, dot_a, dw, dh);
         font.draw_text(gl, tr.beta_badge, bbx + 28, bby + 5, 14, 1.0f, 0.88f, 0.45f, 1.0f, dw, dh);
@@ -1669,7 +1669,7 @@ bool run(const std::string& target_data_dir) {
         if (step == 0) {
             const float mw = dw * 0.62f, mh = dh * 0.54f;
             const float mx = (dw - mw) * 0.5f, my = dh * 0.22f;
-            gl.draw_wii_panel(mx, my, mw, mh, 1.0f, dw, dh);
+            gl.draw_ui_panel(mx, my, mw, mh, 1.0f, dw, dh);
             gl.draw_circle(mx + 28, my + 24, 13.0f, 0.96f, 0.98f, 1.0f, 1.0f, dw, dh);
             gl.draw_circle(mx + 28, my + 24, 10.5f, 0.88f, 0.12f, 0.14f, 1.0f, dw, dh);
             font.draw_text(gl, "!", mx + 24.5f, my + 14.0f, 18, 1, 1, 1, 1, dw, dh);
@@ -1699,13 +1699,13 @@ bool run(const std::string& target_data_dir) {
             }
 
             const float px = dw * 0.38f, py = dh * 0.21f, pw = dw * 0.56f, ph = dh * 0.53f;
-            gl.draw_wii_panel(px, py, pw, ph, 0.0f, dw, dh);
+            gl.draw_ui_panel(px, py, pw, ph, 0.0f, dw, dh);
 
             const float tx = px + 28.0f;
             const float tw = pw - 56.0f;
             std::string sub_title;
             if (step == 1) sub_title = tr.lang_prompt;
-            else if (step == 2) sub_title = "Sonic Unleashed Wii (PAL - RSVP8P)";
+            else if (step == 2) sub_title = "Sonic Unleashed (PAL - RSVP8P)";
             else if (step == 3) sub_title = tr.btn_install;
             else if (step == 4) sub_title = tr.header_installing;
             else if (step == 5) sub_title = tr.done_title;
@@ -1717,10 +1717,10 @@ bool run(const std::string& target_data_dir) {
             if (step == 2) {
                 font.draw_wrapped(gl, tr.src_prompt, tx, py + 74, tw, 19, 26.0f, 0.95f, 0.98f, 1.0f, 1.0f, dw, dh);
                 font.draw_wrapped(gl, tr.src_sub, tx, py + 130, tw, 16, 22.0f, 0.55f, 0.90f, 1.0f, 1.0f, dw, dh);
-                gl.UseProgram(gl.prog_wii_btn);
-                gl.Uniform2f(gl.GetUniformLocation(gl.prog_wii_btn, "uSize"), tw, 44.0f);
-                gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_btn, "uState"), 0.0f);
-                gl.submit_quad(gl.prog_wii_btn, tx, py + 168, tw, 44.0f, 1, 1, 1, 1, dw, dh);
+                gl.UseProgram(gl.prog_ui_btn);
+                gl.Uniform2f(gl.GetUniformLocation(gl.prog_ui_btn, "uSize"), tw, 44.0f);
+                gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_btn, "uState"), 0.0f);
+                gl.submit_quad(gl.prog_ui_btn, tx, py + 168, tw, 44.0f, 1, 1, 1, 1, dw, dh);
                 const std::string file_txt = selected_disc.empty() ? tr.src_none : selected_disc.filename().string();
                 font.draw_text(gl, file_txt, tx + 16, py + 179, 16, 0.94f, 0.98f, 1.0f, 1.0f, dw, dh);
                 if (!status_error.empty()) {
@@ -1756,11 +1756,11 @@ bool run(const std::string& target_data_dir) {
                 font.draw_wrapped(gl, tr.install_wait, tx, py + 84, tw, 20, 28.0f, 0.96f, 0.99f, 1.0f, 1.0f, dw, dh);
                 font.draw_text(gl, phase, tx, py + 170, 17, 0.58f, 0.92f, 1.0f, 1.0f, dw, dh);
                 const float bx = tx, by = py + ph - 66.0f, bw = tw, bh = 24.0f;
-                gl.UseProgram(gl.prog_wii_bar);
-                gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_bar, "uProg"), disp_prog);
-                gl.Uniform1f(gl.GetUniformLocation(gl.prog_wii_bar, "uTime"), t_sec);
-                gl.Uniform2f(gl.GetUniformLocation(gl.prog_wii_bar, "uSize"), bw, bh);
-                gl.submit_quad(gl.prog_wii_bar, bx, by, bw, bh, 1, 1, 1, 1, dw, dh);
+                gl.UseProgram(gl.prog_ui_bar);
+                gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_bar, "uProg"), disp_prog);
+                gl.Uniform1f(gl.GetUniformLocation(gl.prog_ui_bar, "uTime"), t_sec);
+                gl.Uniform2f(gl.GetUniformLocation(gl.prog_ui_bar, "uSize"), bw, bh);
+                gl.submit_quad(gl.prog_ui_bar, bx, by, bw, bh, 1, 1, 1, 1, dw, dh);
                 char pct[16];
                 std::snprintf(pct, sizeof(pct), "%d%%", int(std::round(disp_prog * 100.0f)));
                 font.draw_text(gl, pct, bx + bw - 50, by - 28, 18, 0.92f, 0.99f, 1.0f, 1.0f, dw, dh);
@@ -1793,19 +1793,19 @@ bool run(const std::string& target_data_dir) {
             } else if (step == 5) {
                 label = tr.btn_launch;
             }
-            draw_wii_btn(gl, font, rc, label, int(i) == cur_idx, enabled, dw, dh, centered);
+            draw_ui_btn(gl, font, rc, label, int(i) == cur_idx, enabled, dw, dh, centered);
         }
 
         const float fy = dh * 0.905f;
         if (step == 4) {
-            draw_wii_prompt(gl, font, dw * 0.44f, fy, "Esc", tr.hint_cancel, dw, dh);
+            draw_ui_prompt(gl, font, dw * 0.44f, fy, "Esc", tr.hint_cancel, dw, dh);
         } else if (step == 5) {
-            draw_wii_prompt(gl, font, dw * 0.36f, fy, "A", tr.hint_accept, dw, dh);
-            draw_wii_prompt(gl, font, dw * 0.54f, fy, "Esc", tr.hint_quit, dw, dh);
+            draw_ui_prompt(gl, font, dw * 0.36f, fy, "A", tr.hint_accept, dw, dh);
+            draw_ui_prompt(gl, font, dw * 0.54f, fy, "Esc", tr.hint_quit, dw, dh);
         } else {
-            draw_wii_prompt(gl, font, dw * 0.30f, fy, "+", tr.hint_choose, dw, dh);
-            draw_wii_prompt(gl, font, dw * 0.45f, fy, "A", tr.hint_accept, dw, dh);
-            draw_wii_prompt(gl, font, dw * 0.61f, fy, "Esc", (step == 0 || step == 1) ? tr.hint_quit : tr.hint_back,
+            draw_ui_prompt(gl, font, dw * 0.30f, fy, "<->", tr.hint_choose, dw, dh);
+            draw_ui_prompt(gl, font, dw * 0.45f, fy, "A", tr.hint_accept, dw, dh);
+            draw_ui_prompt(gl, font, dw * 0.61f, fy, "Esc", (step == 0 || step == 1) ? tr.hint_quit : tr.hint_back,
                             dw, dh);
         }
         font.draw_text(gl, "v0.1.0-beta", float(dw) - 108, float(dh) - 24, 13, 0.55f, 0.78f, 0.94f, 0.85f, dw, dh);
@@ -1814,7 +1814,7 @@ bool run(const std::string& target_data_dir) {
             gl.draw_quad(0, 0, float(dw), float(dh), 0, 0, 0, 0, 0.68f, dw, dh);
             const float mw = dw * 0.56f, mh = dh * 0.52f;
             const float mx = (dw - mw) * 0.5f, my = (dh - mh) * 0.5f;
-            gl.draw_wii_panel(mx, my, mw, mh, 1.0f, dw, dh);
+            gl.draw_ui_panel(mx, my, mw, mh, 1.0f, dw, dh);
             gl.draw_circle(mx + 28, my + 24, 13.0f, 0.96f, 0.98f, 1.0f, 1.0f, dw, dh);
             gl.draw_circle(mx + 28, my + 24, 10.5f, 0.08f, 0.54f, 0.92f, 1.0f, dw, dh);
             font.draw_text(gl, "?", mx + 23.0f, my + 14.0f, 18, 1, 1, 1, 1, dw, dh);
