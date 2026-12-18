@@ -1,6 +1,6 @@
 CXX := g++
 LTO_FLAGS := $(if $(filter 1,$(LTO)),-flto=auto,)
-OPT_FLAGS := -fno-semantic-interposition -ffunction-sections -fdata-sections $(LTO_FLAGS) $(PGO_FLAGS)
+OPT_FLAGS := -fno-semantic-interposition -fno-plt -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math -fno-stack-protector $(LTO_FLAGS) $(PGO_FLAGS)
 ARCH_FLAGS ?= -march=native
 CXXFLAGS := -std=c++20 -O3 $(ARCH_FLAGS) -fwrapv $(OPT_FLAGS) -Wall -Wextra -Isrc $(shell pkg-config --cflags freetype2 libpng)
 
@@ -22,11 +22,11 @@ build/generated/recomp_funcs.o: src/generated/recomp_funcs.cpp $(HEADERS)
 
 build/generated/%.o: src/generated/%.cpp src/ppc_context.hpp src/memory.hpp src/sdk_hle.hpp
 	@mkdir -p $(dir $@)
-	$(CXX) -std=c++20 -O2 $(ARCH_FLAGS) -fwrapv $(OPT_FLAGS) -Wall -Wextra -Isrc -c -o $@ $<
+	$(CXX) -std=c++20 -O3 $(ARCH_FLAGS) -fwrapv $(OPT_FLAGS) -Wall -Wextra -Isrc -c -o $@ $<
 
 build/generated_rso/%.o: src/generated_rso/%.cpp src/rso_runtime.hpp src/ppc_context.hpp src/memory.hpp src/sdk_hle.hpp
 	@mkdir -p $(dir $@)
-	$(CXX) -std=c++20 -O2 $(ARCH_FLAGS) -fwrapv $(OPT_FLAGS) -Wall -Wextra -Isrc -c -o $@ $<
+	$(CXX) -std=c++20 -O3 $(ARCH_FLAGS) -fwrapv $(OPT_FLAGS) -Wall -Wextra -Isrc -c -o $@ $<
 
 build/%.o: src/%.cpp $(HEADERS)
 	@mkdir -p $(dir $@)
@@ -43,6 +43,7 @@ pgo-gen:
 	$(MAKE) -j$$(nproc) PGO_FLAGS="-fprofile-generate=build/pgo" PGO_LDFLAGS="-fprofile-generate=build/pgo"
 
 pgo-use:
+	rm -f $(OBJS)
 	$(MAKE) -j$$(nproc) PGO_FLAGS="-fprofile-use=build/pgo -fprofile-correction"
 
 .PHONY: all test clean pgo-gen pgo-use

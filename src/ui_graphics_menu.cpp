@@ -130,7 +130,11 @@ const Rgba kHelpText = hex(0xCFEFF7), kLocked = hex(0x6F8790), kWarn = hex(0xFFD
 
 std::vector<UiVertex> g_verts;
 GLuint g_prog = 0, g_vao = 0, g_vbo = 0;
+GLuint g_osd_vao = 0, g_osd_vbo = 0;
+size_t g_vbo_cap = 0, g_osd_vbo_cap = 0;
+GLsizei g_osd_vert_count = 0;
 GLint g_u_screen = -1, g_u_font = -1, g_u_img = -1;
+int g_screen_u_w = -1, g_screen_u_h = -1;
 bool g_gl_ready = false, g_gl_failed = false;
 int g_scissor[4] = {0, 0, 0, 0};  // GL scissor rect of the batch (w = 0: none)
 
@@ -176,6 +180,8 @@ struct Glyph {
 };
 struct FontAtlas {
     std::unordered_map<uint32_t, Glyph> glyphs;
+    Glyph ascii[128]{};
+    bool has_ascii[128]{};
     GLuint tex = 0;
 };
 struct Font {
@@ -257,6 +263,7 @@ FontFile find_cjk_font() {
 constexpr uint32_t kArrowL = 0x25C0, kArrowR = 0x25B6, kArrowU = 0x25B2, kArrowD = 0x25BC;
 
 bool build_font(Font& f, int px) {
+    if (f.cur && f.px == px) return true;
     if (f.failed) return false;
     auto existing = f.atlases.find(px);
     if (existing != f.atlases.end() && existing->second.tex) {
@@ -333,6 +340,10 @@ bool build_font(Font& f, int px) {
         g.v0 = float(b.y) / ah;
         g.u1 = float(b.x + b.w) / aw;
         g.v1 = float(b.y + b.h) / ah;
+        if (c < 128u) {
+            atlas_obj.ascii[c] = g;
+            atlas_obj.has_ascii[c] = true;
+        }
     }
     if (!atlas_obj.tex) gl.GenTextures(1, &atlas_obj.tex);
     gl.BindTexture(GL_TEXTURE_2D, atlas_obj.tex);
@@ -361,19 +372,24 @@ uint32_t next_cp(const char*& p) {
 
 const Glyph* glyph(uint32_t c) {
     if (!g_cur || !g_cur->cur) return nullptr;
+    if (c < 128u) return g_cur->cur->has_ascii[c] ? &g_cur->cur->ascii[c] : nullptr;
     const auto it = g_cur->cur->glyphs.find(c);
     return it == g_cur->cur->glyphs.end() ? nullptr : &it->second;
 }
 
 bool has_glyph(uint32_t c) { return glyph(c) != nullptr; }
 
-float text_width(const std::string& s, float size, float stretch = 1.0f) {
+float text_width_cstr(const char* s, float size, float stretch = 1.0f) {
     if (!g_cur->px) return 0.0f;
     const float k = size / float(g_cur->px);
     float w = 0;
-    for (const char* p = s.c_str(); *p;)
+    for (const char* p = s; *p;)
         if (const Glyph* g = glyph(next_cp(p))) w += float(g->adv) * k * stretch;
     return w;
+}
+
+float text_width(const std::string& s, float size, float stretch = 1.0f) {
+    return text_width_cstr(s.c_str(), size, stretch);
 }
 
 // Text with its baseline at y, colored top -> mid -> bottom over the cap height (mid at its middle);
@@ -414,8 +430,31 @@ void text_grad3(float x, float y, const std::string& s, float size, Rgba top, Rg
     }
 }
 
+void text_solid(float x, float y, const char* s, float size, Rgba col, float stretch = 1.0f) {
+    if (!g_cur->px) return;
+    const float k = size / float(g_cur->px);
+    const float ks = k * stretch;
+    for (const char* p = s; *p;) {
+        const Glyph* g = glyph(next_cp(p));
+        if (!g) continue;
+        if (g->w > 0 && g->h > 0) {
+            const float x0 = std::floor(x + float(g->bx) * ks + 0.5f);
+            const float y0 = std::floor(y - float(g->by) * k + 0.5f);
+            const float x1 = x0 + float(g->w) * ks;
+            const float y1 = y0 + float(g->h) * k;
+            push(x0, y0, 0, 0, 0, 0, 0, 0, col, {}, g->u0, g->v0, 1);
+            push(x1, y0, 0, 0, 0, 0, 0, 0, col, {}, g->u1, g->v0, 1);
+            push(x1, y1, 0, 0, 0, 0, 0, 0, col, {}, g->u1, g->v1, 1);
+            push(x0, y0, 0, 0, 0, 0, 0, 0, col, {}, g->u0, g->v0, 1);
+            push(x1, y1, 0, 0, 0, 0, 0, 0, col, {}, g->u1, g->v1, 1);
+            push(x0, y1, 0, 0, 0, 0, 0, 0, col, {}, g->u0, g->v1, 1);
+        }
+        x += float(g->adv) * ks;
+    }
+}
+
 void text(float x, float y, const std::string& s, float size, Rgba col, float stretch = 1.0f) {
-    text_grad3(x, y, s, size, col, col, col, stretch);
+    text_solid(x, y, s.c_str(), size, col, stretch);
 }
 
 // Chrome label with a dark crisp 8-way integer-pixel outline
@@ -493,23 +532,32 @@ bool init_gl() {
     g_u_screen = gl.GetUniformLocation(g_prog, "u_screen");
     g_u_font = gl.GetUniformLocation(g_prog, "u_font");
     g_u_img = gl.GetUniformLocation(g_prog, "u_img");
-    gl.GenVertexArrays(1, &g_vao);
-    gl.BindVertexArray(g_vao);
-    gl.GenBuffers(1, &g_vbo);
-    gl.BindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    const GLsizei stride = sizeof(UiVertex);
-    const auto attr = [&](GLuint i, GLint n, size_t off) {
-        gl.EnableVertexAttribArray(i);
-        gl.VertexAttribPointer(i, n, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(off));
+    gl.UseProgram(g_prog);
+    gl.Uniform1i(g_u_font, 0);
+    gl.Uniform1i(g_u_img, 1);
+    const auto setup_vao = [](GLuint& vao, GLuint& vbo) {
+        gl.GenVertexArrays(1, &vao);
+        gl.BindVertexArray(vao);
+        gl.GenBuffers(1, &vbo);
+        gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+        const GLsizei stride = sizeof(UiVertex);
+        const auto attr = [&](GLuint i, GLint n, size_t off) {
+            gl.EnableVertexAttribArray(i);
+            gl.VertexAttribPointer(i, n, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(off));
+        };
+        attr(0, 2, offsetof(UiVertex, x));
+        attr(1, 2, offsetof(UiVertex, lx));
+        attr(2, 2, offsetof(UiVertex, hw));
+        attr(3, 2, offsetof(UiVertex, radius));
+        attr(4, 4, offsetof(UiVertex, fill));
+        attr(5, 4, offsetof(UiVertex, bcol));
+        attr(6, 2, offsetof(UiVertex, u));
+        attr(7, 1, offsetof(UiVertex, kind));
     };
-    attr(0, 2, offsetof(UiVertex, x));
-    attr(1, 2, offsetof(UiVertex, lx));
-    attr(2, 2, offsetof(UiVertex, hw));
-    attr(3, 2, offsetof(UiVertex, radius));
-    attr(4, 4, offsetof(UiVertex, fill));
-    attr(5, 4, offsetof(UiVertex, bcol));
-    attr(6, 2, offsetof(UiVertex, u));
-    attr(7, 1, offsetof(UiVertex, kind));
+    setup_vao(g_vao, g_vbo);
+    setup_vao(g_osd_vao, g_osd_vbo);
+    g_osd_vbo_cap = 256u * sizeof(UiVertex);
+    gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(g_osd_vbo_cap), nullptr, GL_DYNAMIC_DRAW);
     g_pad_xbox_tex = load_ui_png("textures/ui_pad_xbox.png", g_pad_xbox_w, g_pad_xbox_h);
     g_pad_ps_tex = load_ui_png("textures/ui_pad_ps.png", g_pad_ps_w, g_pad_ps_h);
     if (!g_pad_xbox_tex) std::cerr << "[Menu] failed to load textures/ui_pad_xbox.png\n";
@@ -547,16 +595,25 @@ void flush(int dw, int dh) {
     gl.BlendEquation(GL_FUNC_ADD);
     gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     gl.UseProgram(g_prog);
-    gl.Uniform2f(g_u_screen, float(dw), float(dh));
-    gl.Uniform1i(g_u_font, 0);
-    gl.Uniform1i(g_u_img, 1);
-    gl.ActiveTexture(GL_TEXTURE1);
-    gl.BindTexture(GL_TEXTURE_2D, g_custom_tex);
+    if (dw != g_screen_u_w || dh != g_screen_u_h) {
+        gl.Uniform2f(g_u_screen, float(dw), float(dh));
+        g_screen_u_w = dw;
+        g_screen_u_h = dh;
+    }
+    if (g_custom_tex) {
+        gl.ActiveTexture(GL_TEXTURE1);
+        gl.BindTexture(GL_TEXTURE_2D, g_custom_tex);
+    }
     gl.ActiveTexture(GL_TEXTURE0);
     gl.BindTexture(GL_TEXTURE_2D, (g_cur && g_cur->cur) ? g_cur->cur->tex : 0);
     gl.BindVertexArray(g_vao);
     gl.BindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(g_verts.size() * sizeof(UiVertex)), g_verts.data(), GL_STREAM_DRAW);
+    const size_t bytes = g_verts.size() * sizeof(UiVertex);
+    if (bytes > g_vbo_cap) {
+        g_vbo_cap = std::max(bytes, g_vbo_cap * 2u);
+        gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(g_vbo_cap), nullptr, GL_STREAM_DRAW);
+    }
+    gl.BufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(bytes), g_verts.data());
     gl.DrawArrays(GL_TRIANGLES, 0, GLsizei(g_verts.size()));
     gl.Disable(GL_BLEND);
     gl.Disable(GL_SCISSOR_TEST);
@@ -1427,19 +1484,26 @@ void help_bar(float a) {
 }  // namespace
 
 void draw(int dw, int dh) {
-    const bool open = g_open.load();
-    const clk::time_point now = clk::now();
-    const bool hint = !open && now - g_start < std::chrono::seconds(8);
-    const bool entry = entry_shown();
-    const bool attached = (open && g_in_options.load());
+    const bool open = g_open.load(std::memory_order_relaxed);
+    static bool hint_done = false;
+    clk::time_point now{};
+    bool has_now = false;
+    bool hint = false;
+    if (!open && !hint_done) {
+        now = clk::now();
+        has_now = true;
+        if (now - g_start < std::chrono::seconds(8)) hint = true;
+        else hint_done = true;
+    }
+    const bool entry = (g_opt_seen_ms.load(std::memory_order_relaxed) >= 0) && entry_shown();
+    const bool attached = (open && g_in_options.load(std::memory_order_relaxed));
     const gfx::GfxConfig cfg_osd = gfx::get();
-    const bool show_osd = (cfg_osd.show_fps != 0) && !freecam::active();
     const bool photo = freecam::active();
+    const bool show_osd = (cfg_osd.show_fps != 0) && !photo;
     if ((!open && !hint && !entry && !show_osd && !photo) || dw <= 0 || dh <= 0 || !init_gl()) return;
-    g_hits.clear();
 
     // The game's active image inside the window (4:3, 16:9, or Fill Window)
-    const int ar = gfx::get().aspect_ratio;
+    const int ar = cfg_osd.aspect_ratio;
     float vw = float(dw), vh = float(dh);
     if (ar != 2) {
         const float aspect = (ar == 0) ? (4.0f / 3.0f) : (16.0f / 9.0f);
@@ -1455,6 +1519,74 @@ void draw(int dw, int dh) {
     g_vy = (float(dh) - vh) * 0.5f;
     g_H = vh;
     g_aspect = vw / std::max(1.0f, vh);
+
+    // Ultra-fast OSD-only path: caches FPS pill geometry in g_osd_vbo and skips rebuild/upload when unchanged
+    if (!open && !hint && !entry && !photo && show_osd) {
+        if (!g_hits.empty()) g_hits.clear();
+        const float size = S(0.022f);
+        const int wanted_px = std::clamp(int(std::lround(size)), 10, 128);
+        g_cur = &g_sans;
+        if (!build_font(g_sans, wanted_px)) return;
+
+        const int fps10 = int(std::lround(gxgl::current_fps() * 10.0f));
+        const int ft10 = int(std::lround(gxgl::current_frametime_ms() * 10.0f));
+        static int c_fps10 = -1, c_ft10 = -1, c_dw = -1, c_dh = -1, c_pos = -1, c_ar = -1, c_px = -1;
+        if (fps10 != c_fps10 || ft10 != c_ft10 || dw != c_dw || dh != c_dh || cfg_osd.show_fps != c_pos ||
+            ar != c_ar || wanted_px != c_px) {
+            c_fps10 = fps10;
+            c_ft10 = ft10;
+            c_dw = dw;
+            c_dh = dh;
+            c_pos = cfg_osd.show_fps;
+            c_ar = ar;
+            c_px = wanted_px;
+
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.1f FPS  |  %.1f ms", double(fps10) * 0.1, double(ft10) * 0.1);
+            const float pw = text_width_cstr(buf, size) + S(0.03f), ph = S(0.038f);
+            const float px = (cfg_osd.show_fps == 1) ? S(0.02f) : (float(dw) - pw - S(0.02f));
+            const float py = S(0.02f);
+            g_verts.clear();
+            box(px, py, pw, ph, S(0.008f), {0.0f, 0.05f, 0.09f, 0.72f}, 1.0f, fade(kFrame, 0.7f));
+            text_solid(px + S(0.015f), py + ph * 0.5f + size * 0.35f, buf, size, kTitle);
+
+            g_osd_vert_count = GLsizei(g_verts.size());
+            const size_t bytes = g_verts.size() * sizeof(UiVertex);
+            gl.BindBuffer(GL_ARRAY_BUFFER, g_osd_vbo);
+            if (bytes > g_osd_vbo_cap) {
+                g_osd_vbo_cap = std::max(bytes, g_osd_vbo_cap * 2u);
+                gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(g_osd_vbo_cap), nullptr, GL_DYNAMIC_DRAW);
+            }
+            if (bytes > 0) gl.BufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(bytes), g_verts.data());
+            g_verts.clear();
+        }
+        if (g_osd_vert_count <= 0) return;
+
+        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        gl.Viewport(0, 0, dw, dh);
+        gl.Disable(GL_DEPTH_TEST);
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.Disable(GL_CULL_FACE);
+        gl.ColorMask(1, 1, 1, 1);
+        gl.Enable(GL_BLEND);
+        gl.BlendEquation(GL_FUNC_ADD);
+        gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        gl.UseProgram(g_prog);
+        if (dw != g_screen_u_w || dh != g_screen_u_h) {
+            gl.Uniform2f(g_u_screen, float(dw), float(dh));
+            g_screen_u_w = dw;
+            g_screen_u_h = dh;
+        }
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindTexture(GL_TEXTURE_2D, g_sans.cur ? g_sans.cur->tex : 0);
+        gl.BindVertexArray(g_osd_vao);
+        gl.DrawArrays(GL_TRIANGLES, 0, g_osd_vert_count);
+        gl.Disable(GL_BLEND);
+        return;
+    }
+
+    if (!has_now) now = clk::now();
+    g_hits.clear();
     g_scissor[0] = int(g_vx);
     g_scissor[1] = int(float(dh) - (g_vy + vh));
     g_scissor[2] = int(vw);

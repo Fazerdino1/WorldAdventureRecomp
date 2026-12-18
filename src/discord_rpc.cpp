@@ -13,7 +13,9 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -37,8 +39,17 @@ std::mutex g_mtx;
 std::string g_stage = "Menu Principal";
 bool g_last_werehog = false;
 std::string g_last_stage;
-bool g_last_enabled = false;
+std::atomic<bool> g_last_enabled{false};
+std::atomic<bool> g_rejected{false};
+bool g_handshake_ready = false;
+bool g_logged_connected = false;
+bool g_logged_rejected = false;
+int g_consecutive_hs_drops = 0;
+int g_backoff_sec = 5;
 std::chrono::steady_clock::time_point g_last_send{};
+std::chrono::steady_clock::time_point g_last_drain{};
+std::chrono::steady_clock::time_point g_handshake_sent{};
+std::chrono::steady_clock::time_point g_next_connect_try{};
 std::time_t g_start_time = 0;
 
 void close_ipc() {
@@ -53,6 +64,7 @@ void close_ipc() {
         g_sock = -1;
     }
 #endif
+    g_handshake_ready = false;
 }
 
 bool ipc_connected() {
@@ -63,47 +75,124 @@ bool ipc_connected() {
 #endif
 }
 
+void schedule_backoff(std::chrono::steady_clock::time_point now) {
+    g_next_connect_try = now + std::chrono::seconds(g_backoff_sec);
+    g_backoff_sec = std::min(g_backoff_sec * 2, 120);
+}
+
 bool send_frame(int op, const std::string& json) {
     if (!ipc_connected()) return false;
     uint32_t hdr[2] = {uint32_t(op), uint32_t(json.size())};
+    std::string pkt;
+    pkt.resize(sizeof(hdr) + json.size());
+    std::memcpy(pkt.data(), hdr, sizeof(hdr));
+    if (!json.empty()) std::memcpy(pkt.data() + sizeof(hdr), json.data(), json.size());
 #ifdef _WIN32
-    DWORD w1 = 0, w2 = 0;
-    if (!::WriteFile(g_pipe, hdr, sizeof(hdr), &w1, nullptr) || w1 != sizeof(hdr) ||
-        !::WriteFile(g_pipe, json.data(), static_cast<DWORD>(json.size()), &w2, nullptr) ||
-        w2 != static_cast<DWORD>(json.size())) {
+    DWORD written = 0;
+    if (!::WriteFile(g_pipe, pkt.data(), static_cast<DWORD>(pkt.size()), &written, nullptr) ||
+        written != static_cast<DWORD>(pkt.size())) {
         close_ipc();
+        schedule_backoff(std::chrono::steady_clock::now());
         return false;
     }
     return true;
 #else
-    ssize_t w1 = ::send(g_sock, hdr, sizeof(hdr), MSG_NOSIGNAL);
-    ssize_t w2 = ::send(g_sock, json.data(), json.size(), MSG_NOSIGNAL);
-    if (w1 != ssize_t(sizeof(hdr)) || w2 != ssize_t(json.size())) {
-        close_ipc();
-        return false;
-    }
-    return true;
+    const ssize_t w = ::send(g_sock, pkt.data(), pkt.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (w == ssize_t(pkt.size())) return true;
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+    close_ipc();
+    schedule_backoff(std::chrono::steady_clock::now());
+    return false;
 #endif
 }
 
-void drain_ipc() {
+void handle_ipc_bytes(const uint8_t* data, size_t n, std::chrono::steady_clock::time_point now) {
+    size_t off = 0;
+    while (off + 8u <= n) {
+        uint32_t op = 0, len = 0;
+        std::memcpy(&op, data + off, 4);
+        std::memcpy(&len, data + off + 4, 4);
+        off += 8u;
+        const size_t avail = n - off;
+        const size_t plen = std::min<size_t>(len, avail);
+        const char* payload = reinterpret_cast<const char*>(data + off);
+        off += plen;
+
+        if (op == 1u) {  // FRAME (e.g. READY / SET_ACTIVITY response)
+            g_handshake_ready = true;
+            g_consecutive_hs_drops = 0;
+            g_backoff_sec = 5;
+        } else if (op == 3u) {  // PING -> reply PONG to keep connection alive
+            send_frame(4, std::string(payload, plen));
+        } else if (op == 2u) {  // CLOSE from Discord
+            const std::string msg(payload, plen);
+            const bool bad_id = !g_handshake_ready || msg.find("4000") != std::string::npos ||
+                                msg.find("Invalid Client ID") != std::string::npos;
+            if (bad_id) {
+                g_rejected.store(true, std::memory_order_release);
+                if (!g_logged_rejected) {
+                    std::cout << "[Discord] IPC closed by Discord during handshake (set SWA_DISCORD_APP_ID to a "
+                                 "valid Discord Application ID); disabling reconnects\n";
+                    g_logged_rejected = true;
+                }
+            }
+            close_ipc();
+            schedule_backoff(now);
+            return;
+        }
+    }
+}
+
+void drain_ipc(std::chrono::steady_clock::time_point now) {
+    if (!ipc_connected()) return;
+    uint8_t drain[2048];
 #ifdef _WIN32
-    if (g_pipe == INVALID_HANDLE_VALUE) return;
-    DWORD avail = 0;
-    if (::PeekNamedPipe(g_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-        char drain[1024];
+    for (int iter = 0; iter < 8 && ipc_connected(); ++iter) {
+        DWORD avail = 0;
+        if (!::PeekNamedPipe(g_pipe, nullptr, 0, nullptr, &avail, nullptr)) {
+            close_ipc();
+            schedule_backoff(now);
+            break;
+        }
+        if (avail == 0) break;
         DWORD got = 0;
-        (void)::ReadFile(g_pipe, drain, sizeof(drain), &got, nullptr);
+        if (!::ReadFile(g_pipe, drain, sizeof(drain), &got, nullptr) || got == 0) {
+            close_ipc();
+            schedule_backoff(now);
+            break;
+        }
+        handle_ipc_bytes(drain, size_t(got), now);
     }
 #else
-    if (g_sock < 0) return;
-    char drain[1024];
-    (void)::recv(g_sock, drain, sizeof(drain), MSG_DONTWAIT);
+    for (int iter = 0; iter < 8 && ipc_connected(); ++iter) {
+        const ssize_t got = ::recv(g_sock, drain, sizeof(drain), MSG_DONTWAIT);
+        if (got > 0) {
+            handle_ipc_bytes(drain, size_t(got), now);
+        } else if (got == 0) {
+            if (!g_handshake_ready && ++g_consecutive_hs_drops >= 2) {
+                g_rejected.store(true, std::memory_order_release);
+                if (!g_logged_rejected) {
+                    std::cout << "[Discord] IPC closed during handshake (set SWA_DISCORD_APP_ID to a valid Discord "
+                                 "Application ID); disabling reconnects\n";
+                    g_logged_rejected = true;
+                }
+            }
+            close_ipc();
+            schedule_backoff(now);
+            break;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close_ipc();
+            schedule_backoff(now);
+            break;
+        }
+    }
 #endif
 }
 
-void try_connect() {
-    if (ipc_connected()) return;
+void try_connect(std::chrono::steady_clock::time_point now) {
+    if (ipc_connected() || g_rejected.load(std::memory_order_relaxed)) return;
+    if (now < g_next_connect_try) return;
     static bool logged_missing = false;
 #ifdef _WIN32
     for (int i = 0; i < 10; ++i) {
@@ -116,9 +205,14 @@ void try_connect() {
             if (!app_id || !*app_id) app_id = "1346901234567890123";
             char hs[256];
             std::snprintf(hs, sizeof(hs), "{\"v\":1,\"client_id\":\"%s\"}", app_id);
+            g_handshake_ready = false;
+            g_handshake_sent = now;
             if (!send_frame(0, hs)) continue;
-            drain_ipc();
-            std::cout << "[Discord] Connected to " << path << "\n";
+            drain_ipc(now);
+            if (ipc_connected() && !g_logged_connected) {
+                std::cout << "[Discord] Connected to " << path << "\n";
+                g_logged_connected = true;
+            }
             return;
         }
     }
@@ -145,15 +239,21 @@ void try_connect() {
                 if (!app_id || !*app_id) app_id = "1346901234567890123";
                 char hs[256];
                 std::snprintf(hs, sizeof(hs), "{\"v\":1,\"client_id\":\"%s\"}", app_id);
+                g_handshake_ready = false;
+                g_handshake_sent = now;
                 if (!send_frame(0, hs)) continue;
-                drain_ipc();
-                std::cout << "[Discord] Connected to " << addr.sun_path << "\n";
+                drain_ipc(now);
+                if (ipc_connected() && !g_logged_connected) {
+                    std::cout << "[Discord] Connected to " << addr.sun_path << "\n";
+                    g_logged_connected = true;
+                }
                 return;
             }
             ::close(fd);
         }
     }
 #endif
+    schedule_backoff(now);
     if (!logged_missing) {
         std::cout << "[Discord] No Discord IPC socket found\n";
         logged_missing = true;
@@ -182,7 +282,7 @@ std::string map_stage(const std::string& path) {
 void init() {
     std::lock_guard lk(g_mtx);
     if (!g_start_time) g_start_time = std::time(nullptr);
-    if (gfx::get().discord_rpc) try_connect();
+    if (gfx::get().discord_rpc) try_connect(std::chrono::steady_clock::now());
 }
 
 void shutdown() {
@@ -198,24 +298,51 @@ void note_archive(const std::string& path) {
 }
 
 void update(bool werehog, float fps) {
-    std::lock_guard lk(g_mtx);
-    if (!g_start_time) g_start_time = std::time(nullptr);
     const bool enabled = (gfx::get().discord_rpc != 0);
     if (!enabled) {
+        if (!g_last_enabled.load(std::memory_order_relaxed)) return;
+        std::lock_guard lk(g_mtx);
         close_ipc();
-        g_last_enabled = false;
+        g_last_enabled.store(false, std::memory_order_relaxed);
+        g_rejected.store(false, std::memory_order_relaxed);
+        g_consecutive_hs_drops = 0;
+        g_backoff_sec = 5;
+        g_next_connect_try = {};
         return;
     }
+    if (g_rejected.load(std::memory_order_acquire)) return;
+
+    std::lock_guard lk(g_mtx);
+    if (!g_start_time) g_start_time = std::time(nullptr);
     const auto now = std::chrono::steady_clock::now();
-    const bool changed = (werehog != g_last_werehog || g_stage != g_last_stage || !g_last_enabled);
-    if (!changed && now - g_last_send < std::chrono::seconds(5)) return;
+
+    if (ipc_connected()) {
+        if (!g_handshake_ready || now - g_last_drain >= std::chrono::seconds(1)) {
+            g_last_drain = now;
+            drain_ipc(now);
+        }
+    }
+    if (g_rejected.load(std::memory_order_relaxed)) return;
+
+    if (!ipc_connected()) {
+        if (now < g_next_connect_try) return;
+        try_connect(now);
+        return;  // wait for READY on subsequent ticks before sending SET_ACTIVITY
+    }
+    if (!g_handshake_ready) {
+        if (now - g_handshake_sent < std::chrono::seconds(2)) return;
+        g_handshake_ready = true;
+    }
+
+    const bool changed = (werehog != g_last_werehog || g_stage != g_last_stage ||
+                          !g_last_enabled.load(std::memory_order_relaxed));
+    const auto min_interval = changed ? std::chrono::seconds(2) : std::chrono::seconds(15);
+    if (g_last_send.time_since_epoch().count() != 0 && now - g_last_send < min_interval) return;
+
     g_last_send = now;
     g_last_werehog = werehog;
     g_last_stage = g_stage;
-    g_last_enabled = true;
-
-    if (!ipc_connected()) try_connect();
-    if (!ipc_connected()) return;
+    g_last_enabled.store(true, std::memory_order_relaxed);
 
     char buf[768];
 #ifdef _WIN32
@@ -229,7 +356,7 @@ void update(bool werehog, float fps) {
                   "Recompiled - %s\",\"state\":\"%s | %.0f FPS\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"1\"}",
                   pid, g_stage.c_str(), form, double(fps), static_cast<long long>(g_start_time));
     send_frame(1, buf);
-    drain_ipc();
+    drain_ipc(now);
 }
 
 }  // namespace swa::discord

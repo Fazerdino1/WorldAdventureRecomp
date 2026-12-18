@@ -64,7 +64,7 @@ namespace swa {
 [[gnu::always_inline]] inline float f64_to_f32(double d) {
     const uint64_t u = std::bit_cast<uint64_t>(d);
     const uint32_t e = uint32_t((u >> 52) & 0x7FFu);
-    if (__builtin_expect(e != 0x7FFu && (e < 874u || e >= 897u), 1))
+    if (__builtin_expect(e != 0x7FFu && (e - 874u) >= 23u, 1))
         return float(d);
     return f64_to_f32_slow(u);
 }
@@ -140,6 +140,12 @@ public:
             ::mmap(base_ + MEM2_BASE, MEM2_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd2_, 0) == MAP_FAILED ||
             ::mmap(base_ + UNCACHED2_BASE, MEM2_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd2_, 0) == MAP_FAILED)
             std::abort();
+#ifdef MADV_HUGEPAGE
+        ::madvise(base_ + MEM1_BASE, MEM1_SIZE, MADV_HUGEPAGE);
+        ::madvise(base_ + UNCACHED1_BASE, MEM1_SIZE, MADV_HUGEPAGE);
+        ::madvise(base_ + MEM2_BASE, MEM2_SIZE, MADV_HUGEPAGE);
+        ::madvise(base_ + UNCACHED2_BASE, MEM2_SIZE, MADV_HUGEPAGE);
+#endif
         m1_ = base_ + MEM1_BASE;
         m2_ = base_ + MEM2_BASE;
         mmio1_ = static_cast<uint8_t*>(::mmap(nullptr, MMIO1_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -174,47 +180,47 @@ public:
     WiiMemory& operator=(const WiiMemory&) = delete;
 
     uint8_t* translate(uint32_t vaddr, uint32_t size = 1) {
-        if (vaddr >= MEM1_BASE && (vaddr - MEM1_BASE) + size <= MEM1_SIZE) {
-            return m1_ + (vaddr - MEM1_BASE);
+        if (const uint32_t off = vaddr - MEM1_BASE; __builtin_expect(off < MEM1_SIZE && size <= MEM1_SIZE - off, 1)) {
+            return m1_ + off;
         }
-        if (vaddr >= MEM2_BASE && (vaddr - MEM2_BASE) + size <= MEM2_SIZE) {
-            return m2_ + (vaddr - MEM2_BASE);
+        if (const uint32_t off = vaddr - MEM2_BASE; __builtin_expect(off < MEM2_SIZE && size <= MEM2_SIZE - off, 1)) {
+            return m2_ + off;
         }
-        if (vaddr >= MMIO1_BASE && (vaddr - MMIO1_BASE) + size <= MMIO1_SIZE) {
-            return mmio1_ + (vaddr - MMIO1_BASE);
+        if (const uint32_t off = vaddr - MMIO1_BASE; off < MMIO1_SIZE && size <= MMIO1_SIZE - off) {
+            return mmio1_ + off;
         }
         // Uncached mirrors: 0xC0000000 -> MEM1, 0xD0000000 -> MEM2
-        if (vaddr >= UNCACHED1_BASE && (vaddr - UNCACHED1_BASE) + size <= MEM1_SIZE) {
-            return m1_ + (vaddr - UNCACHED1_BASE);
+        if (const uint32_t off = vaddr - UNCACHED1_BASE; off < MEM1_SIZE && size <= MEM1_SIZE - off) {
+            return m1_ + off;
         }
-        if (vaddr >= UNCACHED2_BASE && (vaddr - UNCACHED2_BASE) + size <= MEM2_SIZE) {
-            return m2_ + (vaddr - UNCACHED2_BASE);
+        if (const uint32_t off = vaddr - UNCACHED2_BASE; off < MEM2_SIZE && size <= MEM2_SIZE - off) {
+            return m2_ + off;
         }
-        if (vaddr >= MMIO2_BASE && (vaddr - MMIO2_BASE) + size <= MMIO2_SIZE) {
-            return mmio2_ + (vaddr - MMIO2_BASE);
+        if (const uint32_t off = vaddr - MMIO2_BASE; off < MMIO2_SIZE && size <= MMIO2_SIZE - off) {
+            return mmio2_ + off;
         }
         return nullptr;
     }
 
     const uint8_t* translate(uint32_t vaddr, uint32_t size = 1) const {
-        if (vaddr >= MEM1_BASE && (vaddr - MEM1_BASE) + size <= MEM1_SIZE) {
-            return m1_ + (vaddr - MEM1_BASE);
+        if (const uint32_t off = vaddr - MEM1_BASE; __builtin_expect(off < MEM1_SIZE && size <= MEM1_SIZE - off, 1)) {
+            return m1_ + off;
         }
-        if (vaddr >= MEM2_BASE && (vaddr - MEM2_BASE) + size <= MEM2_SIZE) {
-            return m2_ + (vaddr - MEM2_BASE);
+        if (const uint32_t off = vaddr - MEM2_BASE; __builtin_expect(off < MEM2_SIZE && size <= MEM2_SIZE - off, 1)) {
+            return m2_ + off;
         }
-        if (vaddr >= MMIO1_BASE && (vaddr - MMIO1_BASE) + size <= MMIO1_SIZE) {
-            return mmio1_ + (vaddr - MMIO1_BASE);
+        if (const uint32_t off = vaddr - MMIO1_BASE; off < MMIO1_SIZE && size <= MMIO1_SIZE - off) {
+            return mmio1_ + off;
         }
         // Uncached mirrors: 0xC0000000 -> MEM1, 0xD0000000 -> MEM2
-        if (vaddr >= UNCACHED1_BASE && (vaddr - UNCACHED1_BASE) + size <= MEM1_SIZE) {
-            return m1_ + (vaddr - UNCACHED1_BASE);
+        if (const uint32_t off = vaddr - UNCACHED1_BASE; off < MEM1_SIZE && size <= MEM1_SIZE - off) {
+            return m1_ + off;
         }
-        if (vaddr >= UNCACHED2_BASE && (vaddr - UNCACHED2_BASE) + size <= MEM2_SIZE) {
-            return m2_ + (vaddr - UNCACHED2_BASE);
+        if (const uint32_t off = vaddr - UNCACHED2_BASE; off < MEM2_SIZE && size <= MEM2_SIZE - off) {
+            return m2_ + off;
         }
-        if (vaddr >= MMIO2_BASE && (vaddr - MMIO2_BASE) + size <= MMIO2_SIZE) {
-            return mmio2_ + (vaddr - MMIO2_BASE);
+        if (const uint32_t off = vaddr - MMIO2_BASE; off < MMIO2_SIZE && size <= MMIO2_SIZE - off) {
+            return mmio2_ + off;
         }
         return nullptr;
     }
@@ -372,9 +378,8 @@ public:
         return v >= 32 ? v - 64 : v;
     }
 
-    float read_psq(uint32_t vaddr, uint32_t gqr, int slot) const {
+    [[gnu::noinline]] float read_psq_slow(uint32_t vaddr, uint32_t gqr, int slot) const {
         const uint32_t ld_type = (gqr >> 16) & 7u;
-        if (__builtin_expect(ld_type == 0u, 1)) return read_f32(vaddr + uint32_t(slot) * 4u);
         const float scale = kPow2[32 - gqr_scale(gqr >> 24)];  // dequantize: value * 2^-scale
         switch (ld_type) {
             case 4: return float(read8(vaddr + uint32_t(slot))) * scale;
@@ -385,14 +390,15 @@ public:
         }
     }
 
+    SWA_HOT float read_psq(uint32_t vaddr, uint32_t gqr, int slot) const {
+        if (__builtin_expect((gqr & 0x00070000u) == 0u, 1)) return read_f32(vaddr + uint32_t(slot) * 4u);
+        return read_psq_slow(vaddr, gqr, slot);
+    }
+
     static float sat(float v, float lo, float hi) { return v != v ? 0.0f : (v < lo ? lo : (v > hi ? hi : v)); }
 
-    void write_psq(uint32_t vaddr, uint32_t gqr, int slot, float v) {
+    [[gnu::noinline]] void write_psq_slow(uint32_t vaddr, uint32_t gqr, int slot, float v) {
         const uint32_t st_type = gqr & 7u;
-        if (__builtin_expect(st_type == 0u, 1)) {
-            write_f32(vaddr + uint32_t(slot) * 4u, v);
-            return;
-        }
         const float scale = kPow2[32 + gqr_scale(gqr >> 8)];  // quantize: value * 2^scale
         switch (st_type) {
             // Quantized stores saturate to the integer type's range (Broadway behavior)
@@ -402,6 +408,14 @@ public:
             case 7: write16(vaddr + uint32_t(slot) * 2u, uint16_t(int16_t(sat(v * scale, -32768.0f, 32767.0f)))); break;
             default: write_f32(vaddr + uint32_t(slot) * 4u, v); break;
         }
+    }
+
+    SWA_HOT void write_psq(uint32_t vaddr, uint32_t gqr, int slot, float v) {
+        if (__builtin_expect((gqr & 7u) == 0u, 1)) {
+            write_f32(vaddr + uint32_t(slot) * 4u, v);
+            return;
+        }
+        write_psq_slow(vaddr, gqr, slot, v);
     }
 
 private:

@@ -51,8 +51,7 @@ std::unordered_map<uint32_t, RecompFunc>& dispatch_table() {
 }
 
 // Reports libm results that are NaN although the inputs were finite (domain errors)
-void check_math(const char* name, double in1, double in2, double out) {
-    if (out == out || in1 != in1 || in2 != in2) return;
+[[gnu::noinline]] void report_math_nan(const char* name, double in1, double in2) {
     static int reported = 0;
     if (reported++ < 40) {
         const PPCContext* c = g_current_ctx;
@@ -60,47 +59,52 @@ void check_math(const char* name, double in1, double in2, double out) {
     }
 }
 
-void hle_cosf(PPCContext& ctx, WiiMemory&) {
+inline void check_math(const char* name, double in1, double in2, double out) {
+    if (__builtin_expect(out == out || in1 != in1 || in2 != in2, 1)) return;
+    report_math_nan(name, in1, in2);
+}
+
+[[gnu::hot]] void hle_cosf(PPCContext& ctx, WiiMemory&) {
     ctx.f[1] = static_cast<double>(std::cos(static_cast<float>(ctx.f[1])));
 }
 
-void hle_sinf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_sinf(PPCContext& ctx, WiiMemory&) {
     ctx.f[1] = static_cast<double>(std::sin(static_cast<float>(ctx.f[1])));
 }
 
-void hle_tanf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_tanf(PPCContext& ctx, WiiMemory&) {
     ctx.f[1] = static_cast<double>(std::tan(static_cast<float>(ctx.f[1])));
 }
 
-void hle_acosf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_acosf(PPCContext& ctx, WiiMemory&) {
     const double in1 = ctx.f[1], in2 = ctx.f[2];
     ctx.f[1] = static_cast<double>(std::acos(static_cast<float>(ctx.f[1])));
     check_math("acosf", in1, in2, ctx.f[1]);
 }
 
-void hle_atan2f(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_atan2f(PPCContext& ctx, WiiMemory&) {
     const double in1 = ctx.f[1], in2 = ctx.f[2];
     ctx.f[1] = static_cast<double>(std::atan2(static_cast<float>(ctx.f[1]),
                                               static_cast<float>(ctx.f[2])));
     check_math("atan2f", in1, in2, ctx.f[1]);
 }
 
-void hle_fabsf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_fabsf(PPCContext& ctx, WiiMemory&) {
     ctx.f[1] = static_cast<double>(std::fabs(static_cast<float>(ctx.f[1])));
 }
 
-void hle_sqrtf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_sqrtf(PPCContext& ctx, WiiMemory&) {
     const double in1 = ctx.f[1], in2 = ctx.f[2];
     ctx.f[1] = static_cast<double>(std::sqrt(static_cast<float>(ctx.f[1])));
     check_math("sqrtf", in1, in2, ctx.f[1]);
 }
 
-void hle_hypotf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_hypotf(PPCContext& ctx, WiiMemory&) {
     ctx.f[1] = static_cast<double>(std::hypot(static_cast<float>(ctx.f[1]),
                                               static_cast<float>(ctx.f[2])));
 }
 
-void hle_powf(PPCContext& ctx, WiiMemory&) {
+[[gnu::hot]] void hle_powf(PPCContext& ctx, WiiMemory&) {
     const double in1 = ctx.f[1], in2 = ctx.f[2];
     ctx.f[1] = static_cast<double>(std::pow(static_cast<float>(ctx.f[1]),
                                             static_cast<float>(ctx.f[2])));
@@ -600,9 +604,9 @@ void hle_dvd_get_drive_status(PPCContext& ctx, WiiMemory&) {
 }
 
 // Host memory is coherent: cache flush/invalidate loops are no-ops; DCZeroRange zeros 32-byte lines in bulk
-void hle_cache_nop(PPCContext&, WiiMemory&) {}
+[[gnu::hot]] void hle_cache_nop(PPCContext&, WiiMemory&) {}
 
-void hle_dc_zero_range(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_dc_zero_range(PPCContext& ctx, WiiMemory& mem) {
     if (ctx.r[4] == 0u) return;
     const uint32_t start = ctx.r[3] & ~31u;
     const uint32_t lines = (ctx.r[4] + (ctx.r[3] & 31u) + 31u) >> 5;
@@ -1072,6 +1076,8 @@ void swa_init_low_memory(WiiMemory& mem) {
     mem.write32(0x80000028u, 0x01800000u);  // Physical MEM1 size (24 MB)
     mem.write32(0x8000002Cu, 0x00000023u);  // Console type (Retail Wii)
     mem.write32(0x80000030u, 0x80890000u);  // ArenaLo (after 64KB boot stack ending at 0x80884368)
+    // ArenaHi == FST_VADDR: the FST window [FST_VADDR, 0x81800000) lives *above* the OS arena, exactly
+    // like the real apploader layout, so nothing the OS/game allocates can ever clobber fst.bin.
     mem.write32(0x80000034u, FST_VADDR);    // ArenaHi (FST sits above)
     mem.write32(0x80000038u, FST_VADDR);    // FST location
     mem.write32(0x8000003Cu, FST_MAX_SIZE); // FST max size
@@ -1093,8 +1099,19 @@ void swa_init_low_memory(WiiMemory& mem) {
 void swa_set_dvd_fst(const DvdFst* fst) { g_dvd_fst = fst; }
 
 uint32_t swa_arena_alloc(WiiMemory& mem, uint32_t size, uint32_t align) {
+    if (align == 0u || (align & (align - 1u)) != 0u) align = 32u;
     uint32_t lo = mem.read32(0x80003100u);
     lo = (lo + align - 1u) & ~(align - 1u);
+    // Never hand out memory inside/above the FST window pinned at the top of MEM1.
+    const uint32_t hi = mem.read32(0x80003104u);
+    if (size == 0u || lo > hi || size > hi - lo) {
+        std::cerr << "[HLE] swa_arena_alloc: MEM1 arena exhausted (lo=0x" << std::hex << lo << ", size=0x"
+                  << size << ", ArenaHi=0x" << hi << ")" << std::dec << " -> falling back to MEM2\n";
+        uint32_t lo2 = mem.read32(0x80003124u);  // MEM2 ArenaLo
+        lo2 = (lo2 + align - 1u) & ~(align - 1u);
+        mem.write32(0x80003124u, lo2 + size);
+        return lo2;
+    }
     mem.write32(0x80003100u, lo + size);
     mem.write32(0x80000030u, lo + size);
     return lo;
@@ -1117,29 +1134,38 @@ uint32_t swa_mftbu() {
     return static_cast<uint32_t>(get_tb_ticks() >> 32);
 }
 
-// Direct-indexed dispatch for MEM1 code (main.dol and the module loaded on the heap)
+// Direct-indexed dispatch for MEM1 (main.dol) and MEM2 (dynamically linked RSO modules, demand-paged)
 constexpr uint32_t kFlatBase = 0x80000000u, kFlatSize = 0x01800000u;
-RecompFunc* alloc_flat_table() {
+constexpr uint32_t kFlat2Base = 0x90000000u, kFlat2Size = 0x04000000u;
+RecompFunc* alloc_flat_table(uint32_t size) {
 #ifndef _WIN32
-    constexpr size_t bytes = (kFlatSize / 4u) * sizeof(RecompFunc);
+    const size_t bytes = size_t(size / 4u) * sizeof(RecompFunc);
     void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != MAP_FAILED) return static_cast<RecompFunc*>(p);
 #endif
-    return static_cast<RecompFunc*>(std::calloc(kFlatSize / 4u, sizeof(RecompFunc)));
+    return static_cast<RecompFunc*>(std::calloc(size / 4u, sizeof(RecompFunc)));
 }
-RecompFunc* const g_flat = alloc_flat_table();
+RecompFunc* const g_flat = alloc_flat_table(kFlatSize);
+RecompFunc* const g_flat2 = alloc_flat_table(kFlat2Size);
 
 void swa_register_func(uint32_t vaddr, RecompFunc fn) {
-    if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) {
-        g_flat[(vaddr - kFlatBase) >> 2] = fn;
-        return;
+    if ((vaddr & 3u) == 0u) {
+        if (vaddr - kFlatBase < kFlatSize) {
+            g_flat[(vaddr - kFlatBase) >> 2] = fn;
+            return;
+        }
+        if (vaddr - kFlat2Base < kFlat2Size) {
+            g_flat2[(vaddr - kFlat2Base) >> 2] = fn;
+            return;
+        }
     }
     dispatch_table()[vaddr] = fn;
 }
 
 RecompFunc swa_get_func(uint32_t vaddr) {
-    if (vaddr - kFlatBase < kFlatSize && (vaddr & 3u) == 0) {
-        return g_flat[(vaddr - kFlatBase) >> 2];
+    if ((vaddr & 3u) == 0u) {
+        if (vaddr - kFlatBase < kFlatSize) return g_flat[(vaddr - kFlatBase) >> 2];
+        if (vaddr - kFlat2Base < kFlat2Size) return g_flat2[(vaddr - kFlat2Base) >> 2];
     }
     auto& tbl = dispatch_table();
     auto it = tbl.find(vaddr);
@@ -1171,13 +1197,13 @@ inline bool mem_span(const WiiMemory& mem, uint32_t vaddr, const uint8_t*& ptr, 
     return false;
 }
 
-void hle_memcpy(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_memcpy(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t dst = ctx.r[3], src = ctx.r[4], n = ctx.r[5];
     if (n == 0u) return;
-    if (dst != WiiMemory::kGatherPipe) {
+    if (__builtin_expect((dst & ~31u) != WiiMemory::kGatherPipe, 1)) {
         uint8_t* d = mem.translate(dst, n);
         const uint8_t* s = mem.translate(src, n);
-        if (d && s) {
+        if (__builtin_expect(d && s, 1)) {
             std::memmove(d, s, n);
             return;
         }
@@ -1185,12 +1211,12 @@ void hle_memcpy(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_memcpy(ctx, mem);
 }
 
-void hle_memset(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_memset(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t dst = ctx.r[3], n = ctx.r[5];
     if (n == 0u) return;
-    if (dst != WiiMemory::kGatherPipe) {
+    if (__builtin_expect((dst & ~31u) != WiiMemory::kGatherPipe, 1)) {
         uint8_t* d = mem.translate(dst, n);
-        if (d) {
+        if (__builtin_expect(d != nullptr, 1)) {
             std::memset(d, int(ctx.r[4] & 0xFFu), n);
             return;
         }
@@ -1198,13 +1224,13 @@ void hle_memset(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_memset(ctx, mem);
 }
 
-void hle_memmove(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_memmove(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t dst = ctx.r[3], src = ctx.r[4], n = ctx.r[5];
     if (n == 0u) return;
-    if (dst != WiiMemory::kGatherPipe) {
+    if (__builtin_expect((dst & ~31u) != WiiMemory::kGatherPipe, 1)) {
         uint8_t* d = mem.translate(dst, n);
         const uint8_t* s = mem.translate(src, n);
-        if (d && s) {
+        if (__builtin_expect(d && s, 1)) {
             std::memmove(d, s, n);
             return;
         }
@@ -1212,7 +1238,7 @@ void hle_memmove(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_memmove(ctx, mem);
 }
 
-void hle_memcmp(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_memcmp(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t a = ctx.r[3], b = ctx.r[4], n = ctx.r[5];
     if (n == 0u) {
         ctx.r[3] = 0u;
@@ -1220,14 +1246,14 @@ void hle_memcmp(PPCContext& ctx, WiiMemory& mem) {
     }
     const uint8_t* pa = mem.translate(a, n);
     const uint8_t* pb = mem.translate(b, n);
-    if (pa && pb) {
+    if (__builtin_expect(pa && pb, 1)) {
         ctx.r[3] = uint32_t(int32_t(std::memcmp(pa, pb, n)));
         return;
     }
     g_lifted_memcmp(ctx, mem);
 }
 
-void hle_strlen(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_strlen(PPCContext& ctx, WiiMemory& mem) {
     const uint8_t* p = nullptr;
     uint32_t avail = 0;
     if (mem_span(mem, ctx.r[3], p, avail)) {
@@ -1239,7 +1265,7 @@ void hle_strlen(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_strlen(ctx, mem);
 }
 
-void hle_strcmp(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_strcmp(PPCContext& ctx, WiiMemory& mem) {
     const uint8_t *pa = nullptr, *pb = nullptr;
     uint32_t avail_a = 0, avail_b = 0;
     if (mem_span(mem, ctx.r[3], pa, avail_a) && mem_span(mem, ctx.r[4], pb, avail_b)) {
@@ -1255,7 +1281,7 @@ void hle_strcmp(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_strcmp(ctx, mem);
 }
 
-void hle_strncmp(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_strncmp(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t n = ctx.r[5];
     if (n == 0u) {
         ctx.r[3] = 0u;
@@ -1272,14 +1298,14 @@ void hle_strncmp(PPCContext& ctx, WiiMemory& mem) {
     g_lifted_strncmp(ctx, mem);
 }
 
-void hle_strcpy(PPCContext& ctx, WiiMemory& mem) {
+[[gnu::hot]] void hle_strcpy(PPCContext& ctx, WiiMemory& mem) {
     const uint32_t dst = ctx.r[3], src = ctx.r[4];
     const uint8_t* ps = nullptr;
     uint32_t avail_s = 0;
     if (mem_span(mem, src, ps, avail_s)) {
         if (const void* z = std::memchr(ps, 0, avail_s)) {
             const uint32_t len = uint32_t(static_cast<const uint8_t*>(z) - ps) + 1u;
-            if (dst != WiiMemory::kGatherPipe) {
+            if (__builtin_expect((dst & ~31u) != WiiMemory::kGatherPipe, 1)) {
                 if (uint8_t* pd = mem.translate(dst, len)) {
                     std::memmove(pd, ps, len);
                     return;
@@ -1610,14 +1636,16 @@ void swa_set_thread_context(PPCContext* ctx, WiiMemory* mem) {
 
 [[gnu::hot]] void swa_call(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
     if (__builtin_expect(g_fast_dispatch, 1)) {
-        const uint32_t off = vaddr - kFlatBase;
-        if (__builtin_expect(off < kFlatSize, 1)) {
-            RecompFunc fn = g_flat[off >> 2];
-            if (__builtin_expect(fn != nullptr, 1)) {
-                if (__builtin_expect((++g_total_calls & 0xFFFu) == 0u, 0)) sched_poll(ctx, mem);
-                fn(ctx, mem);
-                return;
-            }
+        RecompFunc fn = nullptr;
+        if (const uint32_t off = vaddr - kFlatBase; __builtin_expect(off < kFlatSize, 1)) {
+            fn = g_flat[off >> 2];
+        } else if (const uint32_t off2 = vaddr - kFlat2Base; __builtin_expect(off2 < kFlat2Size, 1)) {
+            fn = g_flat2[off2 >> 2];
+        }
+        if (__builtin_expect(fn != nullptr, 1)) {
+            if (__builtin_expect((++g_total_calls & 0xFFFu) == 0u, 0)) sched_poll(ctx, mem);
+            fn(ctx, mem);
+            return;
         }
     }
     swa_call_slow(ctx, mem, vaddr);
@@ -1694,6 +1722,7 @@ void swa_call_slow(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
     if (!traced.empty() && traced.count(vaddr) && trace_live) {
         RecompFunc tf = nullptr;
         if (vaddr - kFlatBase < kFlatSize) tf = g_flat[(vaddr - kFlatBase) >> 2];
+        else if (vaddr - kFlat2Base < kFlat2Size) tf = g_flat2[(vaddr - kFlat2Base) >> 2];
         // =3: only calls whose pointed-to floats (r3..r6) contain a NaN, with the guest back chain
         bool nan_arg = false;
         if (trace_live_env[0] == '3') {
@@ -1757,6 +1786,8 @@ void swa_call_slow(PPCContext& ctx, WiiMemory& mem, uint32_t vaddr) {
     RecompFunc fn = nullptr;
     if (vaddr - kFlatBase < kFlatSize) {
         fn = g_flat[(vaddr - kFlatBase) >> 2];
+    } else if (vaddr - kFlat2Base < kFlat2Size) {
+        fn = g_flat2[(vaddr - kFlat2Base) >> 2];
     } else if (auto it = dispatch_table().find(vaddr); it != dispatch_table().end()) {
         fn = it->second;
     }

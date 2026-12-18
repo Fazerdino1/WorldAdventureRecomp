@@ -2,6 +2,7 @@
 
 #include "discord_rpc.hpp"
 #include "gx_gl.hpp"
+#include "logger.hpp"
 #include "os_sched.hpp"
 #include "sdk_hle.hpp"
 
@@ -9,12 +10,16 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -127,12 +132,20 @@ public:
             }
         }
         std::sort(extents_.begin(), extents_.end(), [](const Extent& a, const Extent& b) { return a.off < b.off; });
-        for (Extent& ext : extents_) {
+        stage_extents_.clear();
+        result_extents_.clear();
+        for (size_t idx = 0; idx < extents_.size(); ++idx) {
+            Extent& ext = extents_[idx];
             if (const size_t at = ext.path.find("/load_main_game/stage");
                 at != std::string::npos && at + 21 < ext.path.size()) {
                 ext.sets_werehog = true;
                 ext.werehog_val = (ext.path[at + 21] == '1');
                 ext.stage_tag = ext.path.substr(at + 16);
+                const size_t slash = ext.path.find('/', at + 16);
+                if (slash != std::string::npos) {
+                    ext.stage_dir = ext.path.substr(at + 16, slash - (at + 16));
+                    stage_extents_[ext.stage_dir].push_back(idx);
+                }
             } else if (ext.path.find("/ui_world_map") != std::string::npos) {
                 ext.sets_werehog = true;
                 ext.werehog_val = false;
@@ -146,17 +159,33 @@ public:
                 ext.werehog_val = false;
                 ext.stage_tag = "title";
             }
+            if (ext.path.size() >= 4) {
+                const std::string tail = ext.path.substr(ext.path.size() - 4);
+                if (tail == ".adx" || tail == ".aix" || tail == ".sfd" ||
+                    tail == ".ADX" || tail == ".AIX" || tail == ".SFD") {
+                    ext.is_audio_stream = true;
+                }
+            }
+            if (ext.path.find("sonic_result.onz") != std::string::npos ||
+                ext.path.find("werehog_result.onz") != std::string::npos) {
+                result_extents_.push_back(idx);
+            }
             ext.has_discord = (ext.path.find("ui_title") != std::string::npos ||
                                ext.path.find("ui_option") != std::string::npos ||
                                ext.path.find("stage") != std::string::npos);
         }
         last_extent_idx_ = SIZE_MAX;
         last_notified_idx_ = SIZE_MAX;
+        last_prefetched_stage_.clear();
+        audio_prefetched_until_.clear();
+        ensure_cache_budget();
+        start_prefetch_thread();
         std::cout << "Disc map: " << extents_.size() << " extents (DOL @0x" << std::hex << dol_off
                   << ", FST @0x" << fst_off << std::dec << ")\n";
     }
 
     ~Disc() {
+        stop_prefetch_thread();
         for (auto& s : open_cache_) {
             if (s.fd >= 0) {
                 ::close(s.fd);
@@ -206,8 +235,16 @@ private:
         bool sets_werehog = false;
         bool werehog_val = false;
         bool has_discord = false;
+        bool is_audio_stream = false;
         std::string stage_tag;
+        std::string stage_dir;
     };
+    struct PrefetchJob {
+        size_t ext_idx = 0;
+        uint64_t blk_start = 0;
+        uint64_t blk_end = 0;  // exclusive
+    };
+    static constexpr uint64_t kBlockSize = 256ULL * 1024u;  // 256 KB blocks
 
     static uint32_t be32(const uint8_t* p) {
         return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
@@ -259,18 +296,153 @@ private:
         slot.used = open_tick_;
         return slot.fd;
     }
+    void ensure_cache_budget() {
+        std::lock_guard lk(cache_mtx_);
+        if (ram_budget_ == 0) {
+            ram_budget_ = detect_ram_cache_budget();
+            max_blocks_ = std::max<size_t>(256u, ram_budget_ / kBlockSize);
+            block_index_.reserve(max_blocks_);
+            slots_.reserve(std::min<size_t>(max_blocks_, 2048u));
+        }
+    }
+    void insert_block_locked(uint64_t key, std::vector<uint8_t>&& buf) {
+        if (block_index_.find(key) != block_index_.end()) return;
+        uint32_t slot_idx = 0;
+        if (slots_.size() < max_blocks_) {
+            slot_idx = static_cast<uint32_t>(slots_.size());
+            slots_.emplace_back();
+        } else {
+            while (slots_[clock_hand_].ref != 0) {
+                slots_[clock_hand_].ref = 0;
+                if (++clock_hand_ >= slots_.size()) clock_hand_ = 0;
+            }
+            slot_idx = static_cast<uint32_t>(clock_hand_);
+            if (++clock_hand_ >= slots_.size()) clock_hand_ = 0;
+            block_index_.erase(slots_[slot_idx].key);
+        }
+        CacheSlot& slot = slots_[slot_idx];
+        slot.key = key;
+        slot.ref = 1;
+        slot.data = std::move(buf);
+        block_index_.emplace(key, slot_idx);
+    }
+    void enqueue_prefetch(size_t ext_idx, uint64_t blk_start, uint64_t blk_end, bool high_prio = false) {
+        if (ext_idx >= extents_.size() || blk_start >= blk_end) return;
+        {
+            std::lock_guard lk(prefetch_mtx_);
+            if (prefetch_q_.size() >= 256u) return;
+            if (high_prio) prefetch_q_.push_front({ext_idx, blk_start, blk_end});
+            else prefetch_q_.push_back({ext_idx, blk_start, blk_end});
+        }
+        prefetch_cv_.notify_one();
+    }
+    void start_prefetch_thread() {
+        if (prefetch_thread_.joinable()) return;
+        prefetch_stop_ = false;
+        prefetch_thread_ = std::thread([this]() { prefetch_worker(); });
+    }
+    void stop_prefetch_thread() {
+        if (!prefetch_thread_.joinable()) return;
+        {
+            std::lock_guard lk(prefetch_mtx_);
+            prefetch_stop_ = true;
+        }
+        prefetch_cv_.notify_all();
+        prefetch_thread_.join();
+    }
+    void prefetch_worker() {
+        std::array<OpenSlot, 8> pf_fds{};
+        uint64_t pf_tick = 0;
+        auto pf_open = [&](size_t ext_idx) -> int {
+            ++pf_tick;
+            size_t lru = 0;
+            for (size_t i = 0; i < pf_fds.size(); ++i) {
+                if (pf_fds[i].ext_idx == ext_idx && pf_fds[i].fd >= 0) {
+                    pf_fds[i].used = pf_tick;
+                    return pf_fds[i].fd;
+                }
+                if (pf_fds[i].used < pf_fds[lru].used) lru = i;
+            }
+            auto& slot = pf_fds[lru];
+            if (slot.fd >= 0) ::close(slot.fd);
+            slot.fd = ::open(extents_[ext_idx].path.c_str(), O_RDONLY);
+            slot.ext_idx = ext_idx;
+            slot.used = pf_tick;
+            return slot.fd;
+        };
+        for (;;) {
+            PrefetchJob job;
+            {
+                std::unique_lock lk(prefetch_mtx_);
+                prefetch_cv_.wait(lk, [&]() { return prefetch_stop_ || !prefetch_q_.empty(); });
+                if (prefetch_stop_) break;
+                job = prefetch_q_.front();
+                prefetch_q_.pop_front();
+            }
+            if (job.ext_idx >= extents_.size()) continue;
+            const Extent& ext = extents_[job.ext_idx];
+            const uint64_t total_blks = (ext.size + kBlockSize - 1u) / kBlockSize;
+            const uint64_t end_blk = std::min(job.blk_end, total_blks);
+            int fd = -1;
+            for (uint64_t b = job.blk_start; b < end_blk; ++b) {
+                if (prefetch_stop_) break;
+                const uint64_t key = (uint64_t(job.ext_idx) << 28) | b;
+                {
+                    std::lock_guard lk(cache_mtx_);
+                    if (block_index_.find(key) != block_index_.end()) continue;
+                }
+                if (fd < 0) {
+                    fd = pf_open(job.ext_idx);
+                    if (fd < 0) break;
+                }
+                const uint64_t blk_start_off = b * kBlockSize;
+                const size_t blk_len = size_t(std::min<uint64_t>(kBlockSize, ext.size - blk_start_off));
+                std::vector<uint8_t> buf(blk_len);
+                size_t got = 0;
+                while (got < blk_len) {
+                    const ssize_t r = ::pread(fd, buf.data() + got, blk_len - got, off_t(blk_start_off + got));
+                    if (r <= 0) break;
+                    got += size_t(r);
+                }
+                if (got < blk_len) std::memset(buf.data() + got, 0, blk_len - got);
+                std::lock_guard lk(cache_mtx_);
+                insert_block_locked(key, std::move(buf));
+            }
+        }
+        for (auto& s : pf_fds) {
+            if (s.fd >= 0) ::close(s.fd);
+        }
+    }
     bool read_extent(size_t ext_idx, uint8_t* dst, uint64_t rel_off, uint32_t len) {
-        gxgl::note_loading_io();
         const Extent& ext = extents_[ext_idx];
+        if (!ext.is_audio_stream) gxgl::note_loading_io();
         if (ext_idx != last_notified_idx_) {
             last_notified_idx_ = ext_idx;
             if (ext.has_discord) discord::note_archive(ext.path);
             if (ext.sets_werehog) gxgl::set_werehog(ext.werehog_val, ext.stage_tag);
         }
-        if (ram_budget_ == 0) ram_budget_ = detect_ram_cache_budget();
-        constexpr uint64_t kBlockSize = 256ULL * 1024u;  // 256 KB blocks: zero stall on large archive header reads
-        const size_t max_blocks = std::max<size_t>(256u, ram_budget_ / kBlockSize);
+        if (!ext.stage_dir.empty() && ext.stage_dir != last_prefetched_stage_) {
+            last_prefetched_stage_ = ext.stage_dir;
+            auto sit = stage_extents_.find(ext.stage_dir);
+            if (sit != stage_extents_.end()) {
+                uint64_t tot_bytes = 0;
+                for (size_t sidx : sit->second) {
+                    const uint64_t nb = (extents_[sidx].size + kBlockSize - 1u) / kBlockSize;
+                    tot_bytes += extents_[sidx].size;
+                    enqueue_prefetch(sidx, 0, nb, false);
+                }
+                for (size_t ridx : result_extents_) {
+                    const uint64_t nb = (extents_[ridx].size + kBlockSize - 1u) / kBlockSize;
+                    enqueue_prefetch(ridx, 0, nb, false);
+                }
+                std::printf("[DVD] prefetching %s (%zu files, %.1fMB) + results in background\n",
+                            ext.stage_dir.c_str(), sit->second.size(), double(tot_bytes) / (1024.0 * 1024.0));
+            }
+        }
+        if (ram_budget_ == 0) ensure_cache_budget();
         uint32_t done = 0;
+        bool had_disk_miss = false;
+        uint64_t last_blk_read = 0;
         while (done < len) {
             const uint64_t cur_off = rel_off + done;
             if (cur_off >= ext.size) {
@@ -278,39 +450,54 @@ private:
                 break;
             }
             const uint64_t blk_idx = cur_off / kBlockSize;
+            last_blk_read = blk_idx;
             const uint64_t blk_off = cur_off % kBlockSize;
             const uint64_t blk_start = blk_idx * kBlockSize;
             const size_t blk_len = size_t(std::min<uint64_t>(kBlockSize, ext.size - blk_start));
             const uint64_t key = (uint64_t(ext_idx) << 28) | blk_idx;
-            auto it = block_cache_.find(key);
-            if (it == block_cache_.end()) {
+            const size_t take = std::min<size_t>(len - done, blk_len - size_t(blk_off));
+            bool hit = false;
+            {
+                std::lock_guard lk(cache_mtx_);
+                auto it = block_index_.find(key);
+                if (it != block_index_.end()) {
+                    CacheSlot& slot = slots_[it->second];
+                    slot.ref = 1;
+                    std::memcpy(dst + done, slot.data.data() + blk_off, take);
+                    hit = true;
+                }
+            }
+            if (!hit) {
+                had_disk_miss = true;
                 const int fd = open_fd(ext_idx);
                 if (fd < 0) return false;
-                if (block_cache_.size() >= max_blocks) {
-                    // Evict oldest block when over budget (rare on 16-32 GB RAM)
-                    auto victim = block_cache_.begin();
-                    for (auto cur = block_cache_.begin(); cur != block_cache_.end(); ++cur)
-                        if (cur->second.used < victim->second.used) victim = cur;
-                    block_cache_.erase(victim);
-                }
-                RamEntry entry;
-                entry.data.resize(blk_len);
+                std::vector<uint8_t> buf(blk_len);
                 size_t got = 0;
                 while (got < blk_len) {
-                    const ssize_t r = ::pread(fd, entry.data.data() + got, blk_len - got, off_t(blk_start + got));
+                    const ssize_t r = ::pread(fd, buf.data() + got, blk_len - got, off_t(blk_start + got));
                     if (r <= 0) break;
                     got += size_t(r);
                 }
-                if (got < blk_len) std::memset(entry.data.data() + got, 0, blk_len - got);
-                entry.used = ++ram_tick_;
-                it = block_cache_.emplace(key, std::move(entry)).first;
-            } else {
-                it->second.used = ++ram_tick_;
+                if (got < blk_len) std::memset(buf.data() + got, 0, blk_len - got);
+                std::memcpy(dst + done, buf.data() + blk_off, take);
+                std::lock_guard lk(cache_mtx_);
+                insert_block_locked(key, std::move(buf));
             }
-            const size_t take = std::min<size_t>(len - done, blk_len - size_t(blk_off));
-            std::memcpy(dst + done, it->second.data.data() + blk_off, take);
             done += uint32_t(take);
         }
+        if (ext.is_audio_stream) {
+            const uint64_t total_blks = (ext.size + kBlockSize - 1u) / kBlockSize;
+            uint64_t& pf_until = audio_prefetched_until_[ext_idx];
+            if (last_blk_read + 4u >= pf_until && last_blk_read + 1u < total_blks) {
+                const uint64_t start_b = std::max(last_blk_read + 1u, pf_until);
+                const uint64_t end_b = std::min(total_blks, last_blk_read + 9u);  // 2 MB ahead
+                if (start_b < end_b) {
+                    enqueue_prefetch(ext_idx, start_b, end_b, true);
+                    pf_until = end_b;
+                }
+            }
+        }
+        log::note_dvd_read(len, had_disk_miss, ext.path.c_str());
         return true;
     }
 
@@ -319,9 +506,10 @@ private:
         int fd = -1;
         uint64_t used = 0;
     };
-    struct RamEntry {
+    struct CacheSlot {
+        uint64_t key = 0;
         std::vector<uint8_t> data;
-        uint64_t used = 0;
+        uint8_t ref = 0;
     };
 
     std::string dir_;
@@ -329,11 +517,23 @@ private:
     std::vector<Extent> extents_;
     std::array<OpenSlot, 32> open_cache_{};
     uint64_t open_tick_ = 0;
-    std::unordered_map<uint64_t, RamEntry> block_cache_;
+    std::mutex cache_mtx_;
+    std::unordered_map<uint64_t, uint32_t> block_index_;
+    std::vector<CacheSlot> slots_;
     size_t ram_budget_ = 0;
-    uint64_t ram_tick_ = 0;
+    size_t max_blocks_ = 256u;
+    size_t clock_hand_ = 0;
     size_t last_extent_idx_ = SIZE_MAX;
     size_t last_notified_idx_ = SIZE_MAX;
+    std::unordered_map<std::string, std::vector<size_t>> stage_extents_;
+    std::vector<size_t> result_extents_;
+    std::string last_prefetched_stage_;
+    std::unordered_map<size_t, uint64_t> audio_prefetched_until_;
+    std::mutex prefetch_mtx_;
+    std::condition_variable prefetch_cv_;
+    std::deque<PrefetchJob> prefetch_q_;
+    bool prefetch_stop_ = false;
+    std::thread prefetch_thread_;
 };
 
 Disc g_disc;
@@ -344,7 +544,6 @@ struct DiDevice : Device {
         (void)cmd;
         switch (op) {
             case 0x71: {  // Read: len, offset >> 2
-                gxgl::note_loading_io();
                 const uint32_t len = mem.read32(in + 4u);
                 const uint64_t off = uint64_t(mem.read32(in + 8u)) << 2;
                 uint8_t* dst = mem.translate(out, len);
@@ -671,8 +870,10 @@ int32_t process(WiiMemory& mem, uint32_t req) {
             return dev.ioctl(mem, a[0], a[1] ? to_virtual(a[1]) : 0u, a[2], a[3] ? to_virtual(a[3]) : 0u, a[4]);
         case kCmdIoctlv: {
             const uint32_t vec = to_virtual(a[3]);
+            const uint32_t nvec = a[1] + a[2];
             std::vector<Vec> v;
-            for (uint32_t i = 0; i < a[1] + a[2]; ++i) {
+            v.reserve(nvec);
+            for (uint32_t i = 0; i < nvec; ++i) {
                 const uint32_t p = mem.read32(vec + i * 8u);
                 const uint32_t va = p ? to_virtual(p) : 0u;
                 mem.write32(vec + i * 8u, va);  // the reply handler hands virtual pointers back

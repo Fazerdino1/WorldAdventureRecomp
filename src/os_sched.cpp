@@ -13,10 +13,14 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace swa {
 
@@ -52,11 +56,15 @@ inline std::chrono::nanoseconds retrace_period() {
     return std::chrono::nanoseconds(1'000'000'000 / 60);
 }
 
+struct ThreadWaiter {
+    std::condition_variable cv;
+};
+
 std::mutex g_mutex;
-std::condition_variable g_cv;
 uint32_t g_running = 0;  // guest OSThread owning the baton
-std::unordered_set<uint32_t> g_started;
+std::unordered_map<uint32_t, std::unique_ptr<ThreadWaiter>> g_threads;
 thread_local uint32_t t_self = 0;
+thread_local ThreadWaiter* t_waiter = nullptr;
 
 bool g_in_interrupt = false;
 void (*g_sync_hook)(WiiMemory&) = nullptr;
@@ -189,7 +197,7 @@ void raise_interrupt(PPCContext& ctx, WiiMemory& mem, uint32_t interrupt) {
 }
 
 // Delivers every interrupt that is due; returns true if any was delivered.
-bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
+bool deliver_due(PPCContext& ctx, WiiMemory& mem, std::chrono::steady_clock::time_point now) {
     bool delivered = false;
     if (g_has_pending.load(std::memory_order_acquire)) {
         std::array<PendingItem, 32> batch;
@@ -207,7 +215,6 @@ bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
             }
         }
     }
-    const auto now = sched_clock();
     if (now < g_next_due) return delivered;
     if (now >= g_next_retrace) {
         const auto rp = retrace_period();
@@ -226,12 +233,13 @@ bool deliver_due(PPCContext& ctx, WiiMemory& mem) {
     return delivered;
 }
 
-[[noreturn]] void guest_thread_main(WiiMemory* mem, uint32_t thread) {
+[[noreturn]] void guest_thread_main(WiiMemory* mem, uint32_t thread, ThreadWaiter* waiter) {
     swa_enable_non_ieee_mode();
     t_self = thread;
+    t_waiter = waiter;
     {
         std::unique_lock lk(g_mutex);
-        g_cv.wait(lk, [] { return g_running == t_self; });
+        waiter->cv.wait(lk, [] { return g_running == t_self; });
     }
     PPCContext ctx;
     for (uint32_t i = 0; i < 32u; ++i) {
@@ -269,11 +277,13 @@ void switch_to(WiiMemory& mem, uint32_t next) {
     if (g_switch_hook) g_switch_hook();
     std::unique_lock lk(g_mutex);
     g_running = next;
-    if (g_started.insert(next).second) {
-        std::thread(guest_thread_main, &mem, next).detach();
+    auto [it, inserted] = g_threads.try_emplace(next);
+    if (inserted) {
+        it->second = std::make_unique<ThreadWaiter>();
+        std::thread(guest_thread_main, &mem, next, it->second.get()).detach();
     }
-    g_cv.notify_all();
-    g_cv.wait(lk, [] { return g_running == t_self; });
+    it->second->cv.notify_one();
+    t_waiter->cv.wait(lk, [] { return g_running == t_self; });
 }
 
 void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield) {
@@ -292,18 +302,24 @@ void select_thread(PPCContext& ctx, WiiMemory& mem, bool yield) {
     mem.write32(kCurrentThreadAddr, 0u);
     // Idle: no thread ready, wait for the next interrupt to make one runnable
     while (mem.read32(kRunQueueBitsAddr) == 0u) {
-        static uint32_t poll_cnt = 0;
-    if (g_sync_hook && (++poll_cnt & 3u) == 0u) g_sync_hook(mem);
-        if (!deliver_due(ctx, mem)) {
+        if (g_sync_hook) g_sync_hook(mem);  // kick staged GX commands immediately before sleeping
+        const auto now = sched_clock();
+        if (!deliver_due(ctx, mem, now)) {
             // Sleep (in host time) until the next emulated event
-            const auto wait = std::min(g_next_retrace, g_next_audio) - sched_clock();
+            const auto wait = g_next_due - now;
             const int speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
             const auto scaled = wait / speed;
-            if (scaled > std::chrono::microseconds(1500)) {
+            if (scaled > std::chrono::microseconds(600)) {
                 std::unique_lock lk(g_pending_mutex);
-                g_pending_cv.wait_for(lk, scaled - std::chrono::microseconds(1000), [] { return !g_pending.empty(); });
-            } else if (scaled.count() > 0) {
+                g_pending_cv.wait_for(lk, scaled - std::chrono::microseconds(300), [] { return !g_pending.empty(); });
+            } else if (scaled > std::chrono::microseconds(50)) {
                 std::this_thread::yield();
+            } else if (scaled.count() > 0) {
+#if defined(__x86_64__) || defined(__i386__)
+                _mm_pause();
+#else
+                std::this_thread::yield();
+#endif
             }
         }
     }
@@ -347,9 +363,12 @@ void sched_adopt_current_thread(WiiMemory& mem) {
     if (t_self != 0u) return;
     t_self = mem.read32(kCurrentThreadAddr);
     g_running = t_self;
-    g_started.insert(t_self);
-    g_next_retrace = sched_clock() + retrace_period();
-    g_next_audio = sched_clock() + kAudioPeriod;
+    auto& waiter = g_threads[t_self];
+    if (!waiter) waiter = std::make_unique<ThreadWaiter>();
+    t_waiter = waiter.get();
+    const auto now = sched_clock();
+    g_next_retrace = now + retrace_period();
+    g_next_audio = now + kAudioPeriod;
     g_next_due = std::min(g_next_retrace, g_next_audio);
 }
 
@@ -361,8 +380,10 @@ void sched_poll(PPCContext& ctx, WiiMemory& mem) {
     }
     static uint32_t poll_cnt = 0;
     if (g_sync_hook && (++poll_cnt & 3u) == 0u) g_sync_hook(mem);
-    if (!g_has_pending.load(std::memory_order_acquire) && sched_clock() < g_next_due) return;
-    if (!deliver_due(ctx, mem)) return;
+    const bool has_pending = g_has_pending.load(std::memory_order_acquire);
+    const auto now = sched_clock();
+    if (!has_pending && now < g_next_due) return;
+    if (!deliver_due(ctx, mem, now)) return;
     if (mem.read32(kRunQueueHintAddr) != 0u) {
         PPCContext sctx = ctx;  // the interrupted code's registers must survive the switch untouched
         select_thread(sctx, mem, false);
@@ -405,12 +426,17 @@ std::chrono::steady_clock::time_point sched_clock() {
     std::lock_guard lk(g_clock_mutex);
     static auto real_last = std::chrono::steady_clock::now();
     static auto virt = real_last;
+    static bool prev_turbo = false;
     const auto real = std::chrono::steady_clock::now();
     const int cur_speed = g_speed_provider ? std::max(1, g_speed_provider()) : 1;
-    virt += (real - real_last) * cur_speed;
+    // Elapsed time since real_last was spent at 1x if we were in the fast path, preventing a huge forward jump
+    // when loading-boost / turbo turns back on after minutes of normal 1x gameplay.
+    const int mult = prev_turbo ? cur_speed : 1;
+    virt += (real - real_last) * mult;
     real_last = real;
+    prev_turbo = (cur_speed > 1);
     offset_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(virt - real).count(), std::memory_order_relaxed);
-    turbo_active.store(cur_speed > 1, std::memory_order_release);
+    turbo_active.store(prev_turbo, std::memory_order_release);
     return virt;
 }
 

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -38,6 +39,19 @@ int g_orig_stdout = -1;
 int g_orig_stderr = -1;
 std::atomic<bool> g_active{false};
 std::atomic<uint64_t> g_last_write_ns{0};
+
+std::atomic<uint32_t> g_dvd_frame_reads{0};
+std::atomic<uint32_t> g_dvd_frame_misses{0};
+std::atomic<uint64_t> g_dvd_frame_bytes{0};
+std::atomic<uint32_t> g_dvd_sec_reads{0};
+std::atomic<uint32_t> g_dvd_sec_misses{0};
+std::atomic<uint64_t> g_dvd_sec_bytes{0};
+std::atomic<uint32_t> g_dvd_tot_reads{0};
+std::atomic<uint32_t> g_dvd_tot_misses{0};
+std::atomic<uint64_t> g_dvd_tot_bytes{0};
+std::mutex g_dvd_path_mtx;
+std::string g_dvd_last_path;
+const char* g_dvd_last_ptr = nullptr;
 
 void write_all_fd(int fd, const char* buf, size_t len) {
     size_t off = 0;
@@ -331,6 +345,56 @@ void flush() {
 #else
     if (g_log_fd >= 0) ::fsync(g_log_fd);
 #endif
+}
+
+void note_dvd_read(uint32_t bytes, bool disk_miss, const char* path) {
+    g_dvd_frame_reads.fetch_add(1u, std::memory_order_relaxed);
+    g_dvd_frame_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    g_dvd_sec_reads.fetch_add(1u, std::memory_order_relaxed);
+    g_dvd_sec_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    g_dvd_tot_reads.fetch_add(1u, std::memory_order_relaxed);
+    g_dvd_tot_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    if (disk_miss) {
+        g_dvd_frame_misses.fetch_add(1u, std::memory_order_relaxed);
+        g_dvd_sec_misses.fetch_add(1u, std::memory_order_relaxed);
+        g_dvd_tot_misses.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (path && path[0] && path != g_dvd_last_ptr) {
+        g_dvd_last_ptr = path;
+        const char* rel = std::strstr(path, "/files/");
+        const char* short_p = rel ? (rel + 7) : path;
+        std::lock_guard lk(g_dvd_path_mtx);
+        g_dvd_last_path = short_p;
+    }
+}
+
+DvdStats take_frame_dvd_stats() {
+    DvdStats s;
+    s.reads = g_dvd_frame_reads.exchange(0u, std::memory_order_relaxed);
+    s.disk_misses = g_dvd_frame_misses.exchange(0u, std::memory_order_relaxed);
+    s.bytes = g_dvd_frame_bytes.exchange(0u, std::memory_order_relaxed);
+    return s;
+}
+
+DvdStats take_sec_dvd_stats() {
+    DvdStats s;
+    s.reads = g_dvd_sec_reads.exchange(0u, std::memory_order_relaxed);
+    s.disk_misses = g_dvd_sec_misses.exchange(0u, std::memory_order_relaxed);
+    s.bytes = g_dvd_sec_bytes.exchange(0u, std::memory_order_relaxed);
+    return s;
+}
+
+DvdStats total_dvd_stats() {
+    DvdStats s;
+    s.reads = g_dvd_tot_reads.load(std::memory_order_relaxed);
+    s.disk_misses = g_dvd_tot_misses.load(std::memory_order_relaxed);
+    s.bytes = g_dvd_tot_bytes.load(std::memory_order_relaxed);
+    return s;
+}
+
+std::string last_dvd_path() {
+    std::lock_guard lk(g_dvd_path_mtx);
+    return g_dvd_last_path;
 }
 
 }  // namespace swa::log

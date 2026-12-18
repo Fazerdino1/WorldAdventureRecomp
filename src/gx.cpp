@@ -19,6 +19,9 @@
 #include <set>
 #include <string>
 #include <vector>
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 namespace swa::gx {
 
@@ -67,7 +70,7 @@ std::vector<uint8_t> g_queue;  // handed over, guarded by g_queue_mutex
 std::mutex g_queue_mutex;
 std::condition_variable g_queue_cv;
 bool g_threaded = false;
-constexpr size_t kStageKick = 128u << 10, kQueueMax = 4u << 20;  // the CPU stalls past kQueueMax, as on a full FIFO
+constexpr size_t kStageKick = 64u << 10, kQueueMax = 16u << 20;  // the CPU stalls past kQueueMax, as on a full FIFO
 
 uint32_t g_cp[256];
 uint32_t g_vsize_cache[8] = {};
@@ -78,8 +81,10 @@ uint32_t g_bp[256];
 uint32_t g_bp_mask = 0xFFFFFFu;
 bool g_bp_dirty = true;
 uint64_t g_bp_gen = 1;
+uint32_t g_bp_tc_limit = 8u;
 uint32_t g_xf[0x1100];  // XF memory 0x0000-0x0FFF and registers 0x1000-0x10FF
 bool g_xf_dirty = true;
+uint64_t g_pdc_gen = 1;
 std::array<std::array<float, 4>, 4> g_tev_regs{};
 std::array<std::array<float, 4>, 4> g_konst{};
 uint64_t g_draws = 0;
@@ -113,10 +118,24 @@ void log_once(uint32_t key, const char* what) {
     if (seen.insert(key).second) std::cout << "  [GX] " << what << " 0x" << std::hex << (key & 0xFFFF) << std::dec << "\n";
 }
 
-inline uint32_t be16(const uint8_t* p) { return (uint32_t(p[0]) << 8) | p[1]; }
-inline uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+inline uint32_t be16(const uint8_t* p) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    return __builtin_bswap16(v);
+}
+inline uint32_t be32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+}
 inline float xf_float(uint32_t addr) { return std::bit_cast<float>(g_xf[addr]); }
 inline uint32_t to_virtual(uint32_t phys) { return (phys & 0x3FFFFFFFu) | 0x80000000u; }
+
+constexpr std::array<float, 256> kU8ToFloat = [] {
+    std::array<float, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = float(i) / 255.0f;
+    return t;
+}();
 
 // ---------------------------------------------------------------------------------------------
 // Register writes
@@ -127,8 +146,10 @@ void cp_write(uint8_t reg, uint32_t v) {
     if (reg == 0x50 || reg == 0x60 || (reg >= 0x70 && reg < 0x98)) {
         g_vsize_valid = 0;
         g_vd_valid = 0;
+        ++g_pdc_gen;
     } else if (reg >= 0xA0 && reg < 0xC0) {
         g_vd_valid = 0;
+        ++g_pdc_gen;
     }
 }
 
@@ -136,6 +157,7 @@ void xf_write(uint32_t addr, uint32_t v) {
     if (addr < 0x1100u) {
         if (g_xf[addr] == v) return;
         g_xf[addr] = v;
+        ++g_pdc_gen;
         if (addr >= 0x600u) g_xf_dirty = true;
         if (addr == 0x1018u || addr == 0x1019u) g_vd_valid = 0;
     }
@@ -219,7 +241,10 @@ void bp_write(WiiMemory& mem, uint32_t v) {
     if (!non_draw_reg && val != old_val) {
         g_bp_dirty = true;
         ++g_bp_gen;
-        if (reg == 0x59) g_xf_dirty = true;
+        if (reg == 0x59) {
+            g_xf_dirty = true;
+            ++g_pdc_gen;
+        }
     }
     switch (reg) {
         case 0xFE:
@@ -339,27 +364,93 @@ uint32_t vertex_size(int vat) {
     return size;
 }
 
-inline float read_comp_scaled(const uint8_t* p, uint32_t fmt, float scale) {
+inline void read_comps_scaled(const uint8_t* d, uint32_t fmt, uint32_t n, float scale, float* out) {
+    if (__builtin_expect(fmt == 3u, 1)) {
+        if (n == 3u) {
+            out[0] = float(int16_t(be16(d))) * scale;
+            out[1] = float(int16_t(be16(d + 2u))) * scale;
+            out[2] = float(int16_t(be16(d + 4u))) * scale;
+            return;
+        }
+        if (n == 2u) {
+            out[0] = float(int16_t(be16(d))) * scale;
+            out[1] = float(int16_t(be16(d + 2u))) * scale;
+            return;
+        }
+        for (uint32_t c = 0; c < n; ++c) out[c] = float(int16_t(be16(d + c * 2u))) * scale;
+        return;
+    }
+    if (__builtin_expect(fmt == 4u, 1)) {
+        if (n == 3u) {
+            out[0] = std::bit_cast<float>(be32(d));
+            out[1] = std::bit_cast<float>(be32(d + 4u));
+            out[2] = std::bit_cast<float>(be32(d + 8u));
+            return;
+        }
+        if (n == 2u) {
+            out[0] = std::bit_cast<float>(be32(d));
+            out[1] = std::bit_cast<float>(be32(d + 4u));
+            return;
+        }
+        for (uint32_t c = 0; c < n; ++c) out[c] = std::bit_cast<float>(be32(d + c * 4u));
+        return;
+    }
     switch (fmt) {
-        case 0: return float(p[0]) * scale;
-        case 1: return float(int8_t(p[0])) * scale;
-        case 2: return float(be16(p)) * scale;
-        case 3: return float(int16_t(be16(p))) * scale;
-        default: return std::bit_cast<float>(be32(p));
+        case 0:
+            for (uint32_t c = 0; c < n; ++c) out[c] = float(d[c]) * scale;
+            break;
+        case 1:
+            for (uint32_t c = 0; c < n; ++c) out[c] = float(int8_t(d[c])) * scale;
+            break;
+        case 2:
+            for (uint32_t c = 0; c < n; ++c) out[c] = float(be16(d + c * 2u)) * scale;
+            break;
+        default:
+            for (uint32_t c = 0; c < n; ++c) out[c] = std::bit_cast<float>(be32(d + c * 4u));
+            break;
     }
 }
 
-void read_color(const uint8_t* p, uint32_t fmt, float out[4]) {
-    uint32_t r = 255, g = 255, b = 255, a = 255;
+inline void read_color(const uint8_t* p, uint32_t fmt, float out[4]) {
     switch (fmt) {
-        case 0: { const uint32_t v = be16(p); r = ((v >> 11) & 31) * 255 / 31; g = ((v >> 5) & 63) * 255 / 63; b = (v & 31) * 255 / 31; break; }
-        case 1: case 2: r = p[0]; g = p[1]; b = p[2]; break;
-        case 3: { const uint32_t v = be16(p); r = ((v >> 12) & 15) * 17; g = ((v >> 8) & 15) * 17; b = ((v >> 4) & 15) * 17; a = (v & 15) * 17; break; }
-        case 4: { const uint32_t v = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
-                  r = ((v >> 18) & 63) * 255 / 63; g = ((v >> 12) & 63) * 255 / 63; b = ((v >> 6) & 63) * 255 / 63; a = (v & 63) * 255 / 63; break; }
-        default: r = p[0]; g = p[1]; b = p[2]; a = p[3]; break;
+        case 0: {
+            const uint32_t v = be16(p);
+            out[0] = kU8ToFloat[((v >> 11) & 31u) * 255u / 31u];
+            out[1] = kU8ToFloat[((v >> 5) & 63u) * 255u / 63u];
+            out[2] = kU8ToFloat[(v & 31u) * 255u / 31u];
+            out[3] = 1.0f;
+            break;
+        }
+        case 1:
+        case 2:
+            out[0] = kU8ToFloat[p[0]];
+            out[1] = kU8ToFloat[p[1]];
+            out[2] = kU8ToFloat[p[2]];
+            out[3] = 1.0f;
+            break;
+        case 3: {
+            const uint32_t v = be16(p);
+            out[0] = kU8ToFloat[((v >> 12) & 15u) * 17u];
+            out[1] = kU8ToFloat[((v >> 8) & 15u) * 17u];
+            out[2] = kU8ToFloat[((v >> 4) & 15u) * 17u];
+            out[3] = kU8ToFloat[(v & 15u) * 17u];
+            break;
+        }
+        case 4: {
+            const uint32_t v = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+            out[0] = kU8ToFloat[((v >> 18) & 63u) * 255u / 63u];
+            out[1] = kU8ToFloat[((v >> 12) & 63u) * 255u / 63u];
+            out[2] = kU8ToFloat[((v >> 6) & 63u) * 255u / 63u];
+            out[3] = kU8ToFloat[(v & 63u) * 255u / 63u];
+            break;
+        }
+        default:
+            out[0] = kU8ToFloat[p[0]];
+            out[1] = kU8ToFloat[p[1]];
+            out[2] = kU8ToFloat[p[2]];
+            out[3] = kU8ToFloat[p[3]];
+            break;
     }
-    out[0] = r / 255.0f; out[1] = g / 255.0f; out[2] = b / 255.0f; out[3] = a / 255.0f;
 }
 
 struct RawVertex {
@@ -482,49 +573,61 @@ inline const uint8_t* fast_attr_ptr(WiiMemory& mem, const AttrDesc& ad, const ui
         p += size;
         return r;
     }
-    const uint32_t idx = ad.mode == 2 ? p[0] : be16(p);
-    p += ad.mode == 2 ? 1 : 2;
-    if (ad.attr == kPos && idx == (ad.mode == 2 ? 0xFFu : 0xFFFFu)) g_skip_vertex = true;
+    const uint32_t idx = (ad.mode == 3) ? be16(p) : p[0];
+    p += (ad.mode == 3) ? 2 : 1;
+    if (__builtin_expect(ad.attr == kPos && idx == (ad.mode == 3 ? 0xFFFFu : 0xFFu), 0)) g_skip_vertex = true;
     const uint32_t off = idx * ad.stride + uint32_t(sub);
-    if (ad.arr_base && off + size <= ad.arr_avail) return ad.arr_base + off;
+    if (__builtin_expect(ad.arr_base != nullptr && off + size <= ad.arr_avail, 1)) return ad.arr_base + off;
     return mem.translate(ad.base_vaddr + off, size);
 }
 
-inline void decode_vertex_fast(WiiMemory& mem, const VertexDesc& vd, const uint8_t*& p, RawVertex& v) {
+inline void init_raw_vertex(const VertexDesc& vd, RawVertex& v) {
+    v = RawVertex{};
+    std::memcpy(v.tex_mtx, vd.def_tex_mtx, sizeof(v.tex_mtx));
+}
+
+inline void decode_vertex_fast(WiiMemory& mem, const VertexDesc& vd, const uint8_t*& p, RawVertex& v,
+                               uint32_t needed_mask = ~0u) {
     v.pn_mtx = vd.has_pn_mtx ? (*p++ & 63) : vd.def_pn_mtx;
-    if (vd.tex_mtx_mask == 0) {
-        std::memcpy(v.tex_mtx, vd.def_tex_mtx, sizeof(v.tex_mtx));
-    } else {
-        for (int i = 0; i < 8; ++i)
-            v.tex_mtx[i] = (vd.tex_mtx_mask & (1u << i)) ? (*p++ & 63) : vd.def_tex_mtx[i];
+    if (__builtin_expect(vd.tex_mtx_mask != 0, 0)) {
+        for (uint32_t m = vd.tex_mtx_mask; m; m &= m - 1u) {
+            const int i = std::countr_zero(m);
+            v.tex_mtx[i] = *p++ & 63;
+        }
     }
 
     for (int k = 0; k < vd.num_attrs; ++k) {
         const AttrDesc& ad = vd.attrs[k];
+        if (__builtin_expect(!(needed_mask & (1u << ad.attr)), 0)) {
+            if (ad.nrm_idx3) p += 3u * (ad.mode == 3 ? 2u : 1u);
+            else if (ad.mode == 1) p += ad.direct_size;
+            else p += (ad.mode == 3 ? 2u : 1u);
+            continue;
+        }
         if (ad.attr == kCol0 || ad.attr == kCol1) {
             const uint8_t* d = fast_attr_ptr(mem, ad, p, ad.direct_size);
             if (d) read_color(d, ad.fmt, v.col[ad.attr - kCol0]);
             v.has_col[ad.attr - kCol0] = true;
             continue;
         }
-        if (ad.nrm_idx3) {
+        if (__builtin_expect(ad.nrm_idx3, 0)) {
             const uint32_t s3 = 3u * ad.cs;
             const uint8_t* d = fast_attr_ptr(mem, ad, p, s3);
             fast_attr_ptr(mem, ad, p, s3, int(s3));
             fast_attr_ptr(mem, ad, p, s3, int(2u * s3));
-            if (d) for (int c = 0; c < 3; ++c) v.nrm[c] = read_comp_scaled(d + c * ad.cs, ad.fmt, ad.scale);
+            if (d) read_comps_scaled(d, ad.fmt, 3u, ad.scale, v.nrm);
             v.has_nrm = true;
             continue;
         }
         const uint8_t* d = fast_attr_ptr(mem, ad, p, ad.direct_size);
         if (!d) continue;
         if (ad.attr == kPos) {
-            for (uint32_t c = 0; c < ad.n; ++c) v.pos[c] = read_comp_scaled(d + c * ad.cs, ad.fmt, ad.scale);
+            read_comps_scaled(d, ad.fmt, ad.n, ad.scale, v.pos);
         } else if (ad.attr == kNrm) {
-            for (int c = 0; c < 3; ++c) v.nrm[c] = read_comp_scaled(d + c * ad.cs, ad.fmt, ad.scale);
+            read_comps_scaled(d, ad.fmt, 3u, ad.scale, v.nrm);
             v.has_nrm = true;
         } else {
-            for (uint32_t c = 0; c < ad.n; ++c) v.tc[ad.attr - kTex0][c] = read_comp_scaled(d + c * ad.cs, ad.fmt, ad.scale);
+            read_comps_scaled(d, ad.fmt, ad.n, ad.scale, v.tc[ad.attr - kTex0]);
         }
     }
 }
@@ -539,23 +642,26 @@ void mtx_row(uint32_t base, const float in[4], float* out, int rows) {
     }
 }
 
-void unpack_rgba(uint32_t c, float out[4]) {
-    out[0] = float((c >> 24) & 255) / 255.0f;
-    out[1] = float((c >> 16) & 255) / 255.0f;
-    out[2] = float((c >> 8) & 255) / 255.0f;
-    out[3] = float(c & 255) / 255.0f;
+inline void unpack_rgba(uint32_t c, float out[4]) {
+    out[0] = kU8ToFloat[(c >> 24) & 255u];
+    out[1] = kU8ToFloat[(c >> 16) & 255u];
+    out[2] = kU8ToFloat[(c >> 8) & 255u];
+    out[3] = kU8ToFloat[c & 255u];
 }
 
 struct DrawCtx {
-    // Projection + viewport folded into GL clip space (constant for all vertices of a draw call)
+    // Projection + viewport pre-folded into GL clip space (constant for all vertices of a draw call)
     bool ortho = false;
-    float pr[6] = {};
-    float vp_sx = 0, vp_ox = 0, vp_sy = 0, vp_oy = 0, vp_sz = 0, vp_oz = 0;
+    float pv_x0 = 0, pv_x1 = 0;
+    float pv_y0 = 0, pv_y1 = 0;
+    float pv_z0 = 0, pv_z1 = 0;
 
     // Color channels
     uint32_t nchan = 0;
     uint32_t cctrl[2] = {}, actrl[2] = {};
     float matreg[2][4] = {}, ambreg[2][4] = {};
+    uint32_t const_col0 = 0, const_col1 = 0;
+    bool all_chan_const = false;
 
     // Pre-unpacked lights (only populated for lights actually enabled by cctrl/actrl)
     struct Light {
@@ -568,29 +674,62 @@ struct DrawCtx {
     uint32_t active_lights = 0;
 
     // Texture coordinate generation
+    struct TexGen {
+        uint8_t type = 0;
+        uint8_t src = 0;
+        bool stq = false;
+        bool simple_2d = false;
+    };
     uint32_t ntex = 0;
     bool dual_tex = false;
+    bool has_emboss = false;
+    bool has_srtg = false;
     uint32_t tex_cfg[8] = {};
     uint32_t tex_post[8] = {};
+    TexGen tg[8]{};
 };
+
+inline uint32_t pack_rgba8(float r, float g, float b, float a) {
+    auto u = [](float x) -> uint32_t {
+        const float c = x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f;
+        return uint32_t(c * 255.0f + 0.5f);
+    };
+    return u(r) | (u(g) << 8) | (u(b) << 16) | (u(a) << 24);
+}
 
 const DrawCtx& make_draw_ctx() {
     static DrawCtx d;
     if (!g_xf_dirty) return d;
     g_xf_dirty = false;
     d.ortho = g_xf[0x1026] != 0;
-    std::memcpy(d.pr, &g_xf[0x1020], sizeof(d.pr));
+    float pr[6];
+    std::memcpy(pr, &g_xf[0x1020], sizeof(pr));
     const float wd = xf_float(0x101A), ht = xf_float(0x101B), zr = xf_float(0x101C);
     const float xo = xf_float(0x101D) - float((g_bp[0x59] & 0x3FF) * 2);
     const float yo = xf_float(0x101E) - float(((g_bp[0x59] >> 10) & 0x3FF) * 2);
     const float zf = xf_float(0x101F);
     const float W = float(gxgl::kEfbWidth), H = float(gxgl::kEfbHeight);
-    d.vp_sx = 2.0f * wd / W;
-    d.vp_ox = 2.0f * xo / W - 1.0f;
-    d.vp_sy = 2.0f * ht / H;
-    d.vp_oy = 1.0f - 2.0f * yo / H;
-    d.vp_sz = 2.0f * zr / 16777215.0f;
-    d.vp_oz = 2.0f * zf / 16777215.0f - 1.0f;
+    const float vp_sx = 2.0f * wd / W;
+    const float vp_ox = 2.0f * xo / W - 1.0f;
+    const float vp_sy = 2.0f * ht / H;
+    const float vp_oy = 1.0f - 2.0f * yo / H;
+    const float vp_sz = 2.0f * zr / 16777215.0f;
+    const float vp_oz = 2.0f * zf / 16777215.0f - 1.0f;
+    if (!d.ortho) {
+        d.pv_x0 = pr[0] * vp_sx;
+        d.pv_x1 = pr[1] * vp_sx - vp_ox;
+        d.pv_y0 = -pr[2] * vp_sy;
+        d.pv_y1 = -pr[3] * vp_sy - vp_oy;
+        d.pv_z0 = pr[4] * vp_sz - vp_oz;
+        d.pv_z1 = pr[5] * vp_sz;
+    } else {
+        d.pv_x0 = pr[0] * vp_sx;
+        d.pv_x1 = pr[1] * vp_sx + vp_ox;
+        d.pv_y0 = -pr[2] * vp_sy;
+        d.pv_y1 = vp_oy - pr[3] * vp_sy;
+        d.pv_z0 = pr[4] * vp_sz;
+        d.pv_z1 = pr[5] * vp_sz + vp_oz;
+    }
 
     d.nchan = std::min<uint32_t>(g_xf[0x1009] & 3u, 2u);
     uint32_t mask_all = 0;
@@ -618,40 +757,89 @@ const DrawCtx& make_draw_ctx() {
 
     d.ntex = std::min<uint32_t>(g_xf[0x103F] & 15u, 8u);
     d.dual_tex = (g_xf[0x1012] & 1) != 0;
+    d.has_emboss = false;
+    d.has_srtg = false;
     for (uint32_t i = 0; i < d.ntex; ++i) {
-        d.tex_cfg[i] = g_xf[0x1040 + i];
+        const uint32_t cfg = g_xf[0x1040 + i];
+        d.tex_cfg[i] = cfg;
         if (d.dual_tex) d.tex_post[i] = g_xf[0x1050 + i];
+        const bool stq = ((cfg >> 1) & 1u) != 0;
+        const uint8_t type = uint8_t((cfg >> 4) & 7u);
+        const uint8_t src = uint8_t((cfg >> 7) & 31u);
+        d.tg[i] = {type, src, stq, type == 0u && src >= 5u && src <= 12u && !d.dual_tex && !stq};
+        if (type == 1u) d.has_emboss = true;
+        if (type == 2u || type == 3u) d.has_srtg = true;
+    }
+    d.all_chan_const = (d.active_lights == 0u) && !d.has_srtg;
+    if (d.all_chan_const) {
+        for (uint32_t ch = 0; ch < d.nchan; ++ch) {
+            if ((d.cctrl[ch] & 1u) || (d.actrl[ch] & 1u)) {
+                d.all_chan_const = false;
+                break;
+            }
+        }
+        if (d.all_chan_const) {
+            d.const_col0 = (d.nchan >= 1u)
+                               ? pack_rgba8(d.matreg[0][0], d.matreg[0][1], d.matreg[0][2], d.matreg[0][3])
+                               : 0u;
+            d.const_col1 = (d.nchan >= 2u)
+                               ? pack_rgba8(d.matreg[1][0], d.matreg[1][1], d.matreg[1][2], d.matreg[1][3])
+                               : 0u;
+        }
     }
     return d;
 }
 
 inline float light_contrib(const DrawCtx::Light& L, uint32_t diffuse_fn, bool atten, bool spot,
                            const float pos[3], const float nrm[3]) {
-    float dir[3] = {L.pos[0] - pos[0], L.pos[1] - pos[1], L.pos[2] - pos[2]};
-    const float dist2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-    const float dist = std::sqrt(dist2);
-    if (dist > 0.0f) {
-        const float inv = 1.0f / dist;
-        dir[0] *= inv; dir[1] *= inv; dir[2] *= inv;
-    }
     float diff = 1.0f;
-    if (diffuse_fn != 0) {
-        diff = dir[0] * nrm[0] + dir[1] * nrm[1] + dir[2] * nrm[2];
-        if (diffuse_fn == 2) diff = std::max(0.0f, diff);
-    }
-    float att = 1.0f;
-    if (atten) {
-        if (spot) {
-            const float cosang = std::max(0.0f, -(dir[0] * L.dir[0] + dir[1] * L.dir[1] + dir[2] * L.dir[2]));
-            const float a = std::max(0.0f, L.a0 + L.a1 * cosang + L.a2 * cosang * cosang);
-            const float k = L.k0 + L.k1 * dist + L.k2 * dist2;
-            att = k > 0.0f ? a / k : a;
+    float dist = 0.0f, dist2 = 0.0f;
+    float dir[3] = {};
+    const bool need_spot = atten && spot;
+    if (diffuse_fn != 0u || need_spot) {
+        dir[0] = L.pos[0] - pos[0];
+        dir[1] = L.pos[1] - pos[1];
+        dir[2] = L.pos[2] - pos[2];
+        if (diffuse_fn == 2u) {
+            const float raw_dot = dir[0] * nrm[0] + dir[1] * nrm[1] + dir[2] * nrm[2];
+            if (raw_dot <= 0.0f) return 0.0f;
+            dist2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+            if (dist2 > 0.0f) {
+                dist = std::sqrt(dist2);
+                const float inv = 1.0f / dist;
+                diff = raw_dot * inv;
+                if (need_spot) {
+                    dir[0] *= inv; dir[1] *= inv; dir[2] *= inv;
+                }
+            } else {
+                return 0.0f;
+            }
         } else {
-            const float ndh = std::max(0.0f, nrm[0] * L.dir[0] + nrm[1] * L.dir[1] + nrm[2] * L.dir[2]);
-            const float a = std::max(0.0f, L.a0 + L.a1 * ndh + L.a2 * ndh * ndh);
-            const float k = L.k0 + L.k1 * ndh + L.k2 * ndh * ndh;
-            att = k > 0.0f ? a / k : a;
+            dist2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+            if (dist2 > 0.0f) {
+                dist = std::sqrt(dist2);
+                const float inv = 1.0f / dist;
+                if (diffuse_fn != 0u) diff = (dir[0] * nrm[0] + dir[1] * nrm[1] + dir[2] * nrm[2]) * inv;
+                if (need_spot) {
+                    dir[0] *= inv; dir[1] *= inv; dir[2] *= inv;
+                }
+            } else if (diffuse_fn != 0u) {
+                return 0.0f;
+            }
         }
+    }
+    if (!atten) return diff;
+    float att;
+    if (spot) {
+        const float cosang = std::max(0.0f, -(dir[0] * L.dir[0] + dir[1] * L.dir[1] + dir[2] * L.dir[2]));
+        const float a = std::max(0.0f, L.a0 + L.a1 * cosang + L.a2 * cosang * cosang);
+        const float k = L.k0 + L.k1 * dist + L.k2 * dist2;
+        att = k > 0.0f ? a / k : a;
+    } else {
+        const float ndh = std::max(0.0f, nrm[0] * L.dir[0] + nrm[1] * L.dir[1] + nrm[2] * L.dir[2]);
+        const float a = std::max(0.0f, L.a0 + L.a1 * ndh + L.a2 * ndh * ndh);
+        const float k = L.k0 + L.k1 * ndh + L.k2 * ndh * ndh;
+        att = k > 0.0f ? a / k : a;
     }
     return diff * att;
 }
@@ -666,8 +854,9 @@ void light_rgb(const DrawCtx& d, uint32_t ctrl, const float pos[3], const float 
     uint32_t mask = ((ctrl >> 2) & 15u) | (((ctrl >> 11) & 15u) << 4);
     const uint32_t diffuse_fn = (ctrl >> 7) & 3u;
     const bool atten = ((ctrl >> 10) & 1) != 0, spot = ((ctrl >> 9) & 1) != 0;
-    for (int l = 0; mask; ++l, mask >>= 1) {
-        if (!(mask & 1u)) continue;
+    while (mask) {
+        const int l = std::countr_zero(mask);
+        mask &= mask - 1u;
         const auto& L = d.lights[l];
         const float w = light_contrib(L, diffuse_fn, atten, spot, pos, nrm);
         lr += L.color[0] * w;
@@ -686,21 +875,108 @@ float light_alpha(const DrawCtx& d, uint32_t ctrl, const float pos[3], const flo
     uint32_t mask = ((ctrl >> 2) & 15u) | (((ctrl >> 11) & 15u) << 4);
     const uint32_t diffuse_fn = (ctrl >> 7) & 3u;
     const bool atten = ((ctrl >> 10) & 1) != 0, spot = ((ctrl >> 9) & 1) != 0;
-    for (int l = 0; mask; ++l, mask >>= 1) {
-        if (!(mask & 1u)) continue;
+    while (mask) {
+        const int l = std::countr_zero(mask);
+        mask &= mask - 1u;
         const auto& L = d.lights[l];
         la += L.color[3] * light_contrib(L, diffuse_fn, atten, spot, pos, nrm);
     }
     return mat * std::clamp(la, 0.0f, 1.0f);
 }
 
-inline uint32_t pack_rgba8(float r, float g, float b, float a) {
-    auto u = [](float x) -> uint32_t {
-        if (!(x > 0.0f)) return 0u;
-        if (x >= 1.0f) return 255u;
-        return uint32_t(x * 255.0f + 0.5f);
-    };
-    return u(r) | (u(g) << 8) | (u(b) << 16) | (u(a) << 24);
+struct PerDrawCache {
+    bool fixed_pn = false;
+    bool use_mvp = false;
+    uint32_t needed_attr_mask = ~0u;
+    float pm[12]{};
+    float nm[9]{};
+    alignas(16) float mvp_c[4][4]{};  // column-major MVP: col0*x + col1*y + col2*z + col3
+    uint32_t eval_ntex = 0;
+    uint8_t tex_mode[8]{};  // 0: general, 1: preloaded 2x3 affine, 2: identity 2D copy
+    float tex_m[8][6]{};    // m0, m1, m2+m3, m4, m5, m6+m7
+};
+
+inline PerDrawCache make_per_draw(const VertexDesc& vd, const DrawCtx& d, uint32_t tc_limit) {
+    PerDrawCache c;
+    c.fixed_pn = !vd.has_pn_mtx;
+    c.use_mvp = c.fixed_pn && (d.active_lights == 0u);
+    if (c.fixed_pn) {
+        const uint32_t pbase = vd.def_pn_mtx * 4u;
+        for (uint32_t k = 0; k < 12u; ++k) c.pm[k] = xf_float(pbase + k);
+        if (c.use_mvp) {
+            if (!d.ortho) {
+                for (int k = 0; k < 4; ++k) {
+                    c.mvp_c[k][0] = d.pv_x0 * c.pm[0 + k] + d.pv_x1 * c.pm[8 + k];
+                    c.mvp_c[k][1] = d.pv_y0 * c.pm[4 + k] + d.pv_y1 * c.pm[8 + k];
+                    c.mvp_c[k][2] = d.pv_z0 * c.pm[8 + k];
+                    c.mvp_c[k][3] = -c.pm[8 + k];
+                }
+                c.mvp_c[3][2] += d.pv_z1;
+            } else {
+                for (int k = 0; k < 4; ++k) {
+                    c.mvp_c[k][0] = d.pv_x0 * c.pm[0 + k];
+                    c.mvp_c[k][1] = d.pv_y0 * c.pm[4 + k];
+                    c.mvp_c[k][2] = d.pv_z0 * c.pm[8 + k];
+                    c.mvp_c[k][3] = 0.0f;
+                }
+                c.mvp_c[3][0] += d.pv_x1;
+                c.mvp_c[3][1] += d.pv_y1;
+                c.mvp_c[3][2] += d.pv_z1;
+                c.mvp_c[3][3] = 1.0f;
+            }
+        } else {
+            const uint32_t nb = 0x400u + (vd.def_pn_mtx & 31u) * 3u;
+            for (uint32_t k = 0; k < 9u; ++k) c.nm[k] = xf_float(nb + k);
+        }
+    }
+    c.eval_ntex = d.has_emboss ? d.ntex : std::min(d.ntex, tc_limit);
+    uint32_t mask = (1u << kPos);
+    if (d.active_lights != 0u) mask |= (1u << kNrm);
+    if (!d.all_chan_const && d.nchan > 0u) {
+        for (uint32_t ch = 0; ch < d.nchan; ++ch) {
+            const uint32_t cc = d.cctrl[ch], ac = d.actrl[ch];
+            if ((cc & 1u) || (ac & 1u) || ((cc >> 6) & 1u) || ((ac >> 6) & 1u)) {
+                mask |= (1u << (kCol0 + ch));
+                if (ch == 1u) mask |= (1u << kCol0);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < c.eval_ntex; ++i) {
+        const auto& tg = d.tg[i];
+        if (tg.type == 0u) {
+            if (tg.src == 1u) mask |= (1u << kNrm);
+            else if (tg.src >= 5u && tg.src <= 12u) mask |= (1u << (kTex0 + (tg.src - 5u)));
+        }
+        if (tg.simple_2d && !(vd.tex_mtx_mask & (1u << i))) {
+            const uint32_t mb = vd.def_tex_mtx[i] * 4u;
+            const float m0 = xf_float(mb), m1 = xf_float(mb + 1u);
+            const float m23 = xf_float(mb + 2u) + xf_float(mb + 3u);
+            const float m4 = xf_float(mb + 4u), m5 = xf_float(mb + 5u);
+            const float m67 = xf_float(mb + 6u) + xf_float(mb + 7u);
+            if (m0 == 1.0f && m1 == 0.0f && m23 == 0.0f && m4 == 0.0f && m5 == 1.0f && m67 == 0.0f) {
+                c.tex_mode[i] = 2u;
+            } else {
+                c.tex_mode[i] = 1u;
+                c.tex_m[i][0] = m0; c.tex_m[i][1] = m1; c.tex_m[i][2] = m23;
+                c.tex_m[i][3] = m4; c.tex_m[i][4] = m5; c.tex_m[i][5] = m67;
+            }
+        }
+    }
+    c.needed_attr_mask = mask;
+    return c;
+}
+
+inline const PerDrawCache& get_per_draw(int vat, const VertexDesc& vd, const DrawCtx& d, uint32_t tc_limit) {
+    static PerDrawCache s_cache;
+    static uint64_t s_gen = 0;
+    static int s_vat = -1;
+    static uint32_t s_tc = 0;
+    if (__builtin_expect(s_gen == g_pdc_gen && s_vat == vat && s_tc == tc_limit, 1)) return s_cache;
+    s_cache = make_per_draw(vd, d, tc_limit);
+    s_gen = g_pdc_gen;
+    s_vat = vat;
+    s_tc = tc_limit;
+    return s_cache;
 }
 
 void light_rgb_alpha(const DrawCtx& d, uint32_t cctrl, uint32_t actrl, const float pos[3], const float nrm[3],
@@ -712,8 +988,9 @@ void light_rgb_alpha(const DrawCtx& d, uint32_t cctrl, uint32_t actrl, const flo
         uint32_t mask = ((cctrl >> 2) & 15u) | (((cctrl >> 11) & 15u) << 4);
         const uint32_t diffuse_fn = (cctrl >> 7) & 3u;
         const bool atten = ((cctrl >> 10) & 1) != 0, spot = ((cctrl >> 9) & 1) != 0;
-        for (int l = 0; mask; ++l, mask >>= 1) {
-            if (!(mask & 1u)) continue;
+        while (mask) {
+            const int l = std::countr_zero(mask);
+            mask &= mask - 1u;
             const auto& L = d.lights[l];
             const float w = light_contrib(L, diffuse_fn, atten, spot, pos, nrm);
             lr += L.color[0] * w;
@@ -739,66 +1016,93 @@ void light_rgb_alpha(const DrawCtx& d, uint32_t cctrl, uint32_t actrl, const flo
     }
 }
 
-inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) {
-    float view[3];
-    const uint32_t pbase = rv.pn_mtx * 4u;
-    for (int r = 0; r < 3; ++r) {
-        const uint32_t a = pbase + uint32_t(r) * 4u;
-        view[r] = xf_float(a) * rv.pos[0] + xf_float(a + 1) * rv.pos[1] + xf_float(a + 2) * rv.pos[2] + xf_float(a + 3);
-    }
+inline void transform(const DrawCtx& d, const PerDrawCache& pdc, const RawVertex& rv, gxgl::Vertex& out,
+                      uint32_t tc_limit) {
+    float view[3] = {};
     float nrm[3] = {0, 0, 1};
-    if (rv.has_nrm && d.active_lights != 0u) {
-        const uint32_t nb = 0x400u + (rv.pn_mtx & 31u) * 3u;
-        for (int r = 0; r < 3; ++r)
-            nrm[r] = xf_float(nb + r * 3) * rv.nrm[0] + xf_float(nb + r * 3 + 1) * rv.nrm[1] + xf_float(nb + r * 3 + 2) * rv.nrm[2];
-        const float len = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
-        if (len > 0.0f) {
-            const float inv = 1.0f / len;
-            nrm[0] *= inv; nrm[1] *= inv; nrm[2] *= inv;
+    const float px = rv.pos[0], py = rv.pos[1], pz = rv.pos[2];
+    if (__builtin_expect(pdc.use_mvp, 1)) {
+#if defined(__SSE__)
+        const __m128 p0 = _mm_mul_ps(_mm_load_ps(pdc.mvp_c[0]), _mm_set1_ps(px));
+        const __m128 p1 = _mm_mul_ps(_mm_load_ps(pdc.mvp_c[1]), _mm_set1_ps(py));
+        const __m128 p2 = _mm_mul_ps(_mm_load_ps(pdc.mvp_c[2]), _mm_set1_ps(pz));
+        const __m128 p3 = _mm_load_ps(pdc.mvp_c[3]);
+        _mm_storeu_ps(out.pos, _mm_add_ps(_mm_add_ps(p0, p1), _mm_add_ps(p2, p3)));
+#else
+        out.pos[0] = pdc.mvp_c[0][0] * px + pdc.mvp_c[1][0] * py + pdc.mvp_c[2][0] * pz + pdc.mvp_c[3][0];
+        out.pos[1] = pdc.mvp_c[0][1] * px + pdc.mvp_c[1][1] * py + pdc.mvp_c[2][1] * pz + pdc.mvp_c[3][1];
+        out.pos[2] = pdc.mvp_c[0][2] * px + pdc.mvp_c[1][2] * py + pdc.mvp_c[2][2] * pz + pdc.mvp_c[3][2];
+        out.pos[3] = pdc.mvp_c[0][3] * px + pdc.mvp_c[1][3] * py + pdc.mvp_c[2][3] * pz + pdc.mvp_c[3][3];
+#endif
+    } else {
+        if (pdc.fixed_pn) {
+            view[0] = pdc.pm[0] * px + pdc.pm[1] * py + pdc.pm[2] * pz + pdc.pm[3];
+            view[1] = pdc.pm[4] * px + pdc.pm[5] * py + pdc.pm[6] * pz + pdc.pm[7];
+            view[2] = pdc.pm[8] * px + pdc.pm[9] * py + pdc.pm[10] * pz + pdc.pm[11];
+        } else {
+            const uint32_t pbase = rv.pn_mtx * 4u;
+            for (int r = 0; r < 3; ++r) {
+                const uint32_t a = pbase + uint32_t(r) * 4u;
+                view[r] = xf_float(a) * px + xf_float(a + 1) * py + xf_float(a + 2) * pz + xf_float(a + 3);
+            }
+        }
+        if (rv.has_nrm && d.active_lights != 0u) {
+            if (pdc.fixed_pn) {
+                nrm[0] = pdc.nm[0] * rv.nrm[0] + pdc.nm[1] * rv.nrm[1] + pdc.nm[2] * rv.nrm[2];
+                nrm[1] = pdc.nm[3] * rv.nrm[0] + pdc.nm[4] * rv.nrm[1] + pdc.nm[5] * rv.nrm[2];
+                nrm[2] = pdc.nm[6] * rv.nrm[0] + pdc.nm[7] * rv.nrm[1] + pdc.nm[8] * rv.nrm[2];
+            } else {
+                const uint32_t nb = 0x400u + (rv.pn_mtx & 31u) * 3u;
+                for (int r = 0; r < 3; ++r)
+                    nrm[r] = xf_float(nb + r * 3) * rv.nrm[0] + xf_float(nb + r * 3 + 1) * rv.nrm[1] +
+                             xf_float(nb + r * 3 + 2) * rv.nrm[2];
+            }
+            const float len2 = nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2];
+            if (len2 > 0.0f) {
+                const float inv = 1.0f / std::sqrt(len2);
+                nrm[0] *= inv; nrm[1] *= inv; nrm[2] *= inv;
+            }
+        }
+        // Projection + GX viewport pre-folded into GL clip space
+        if (!d.ortho) {  // perspective
+            out.pos[0] = d.pv_x0 * view[0] + d.pv_x1 * view[2];
+            out.pos[1] = d.pv_y0 * view[1] + d.pv_y1 * view[2];
+            out.pos[2] = d.pv_z0 * view[2] + d.pv_z1;
+            out.pos[3] = -view[2];
+        } else {
+            out.pos[0] = d.pv_x0 * view[0] + d.pv_x1;
+            out.pos[1] = d.pv_y0 * view[1] + d.pv_y1;
+            out.pos[2] = d.pv_z0 * view[2] + d.pv_z1;
+            out.pos[3] = 1.0f;
         }
     }
 
-    // Projection + GX viewport folded into GL clip space
-    float clip[4];
-    if (!d.ortho) {  // perspective
-        clip[0] = d.pr[0] * view[0] + d.pr[1] * view[2];
-        clip[1] = d.pr[2] * view[1] + d.pr[3] * view[2];
-        clip[2] = d.pr[4] * view[2] + d.pr[5];
-        clip[3] = -view[2];
-    } else {
-        clip[0] = d.pr[0] * view[0] + d.pr[1];
-        clip[1] = d.pr[2] * view[1] + d.pr[3];
-        clip[2] = d.pr[4] * view[2] + d.pr[5];
-        clip[3] = 1.0f;
-    }
-    out.pos[0] = clip[0] * d.vp_sx + clip[3] * d.vp_ox;
-    out.pos[1] = clip[3] * d.vp_oy - clip[1] * d.vp_sy;
-    out.pos[2] = clip[2] * d.vp_sz + clip[3] * d.vp_oz;
-    out.pos[3] = clip[3];
-
     // Color channels
-    static const float kOne[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float ch_col[2][4]{};
-    if (d.nchan == 0u) {
+    if (__builtin_expect(d.all_chan_const, 0)) {
+        out.col0 = d.const_col0;
+        out.col1 = d.const_col1;
+    } else if (d.nchan == 0u) {
         out.col0 = 0u;
         out.col1 = 0u;
     } else {
+        static const float kOne[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         for (uint32_t ch = 0; ch < d.nchan; ++ch) {
             const uint32_t cctrl = d.cctrl[ch], actrl = d.actrl[ch];
             const float* vtx = rv.has_col[ch] ? rv.col[ch] : (ch == 1 && rv.has_col[0] ? rv.col[0] : nullptr);
             const float* vc = vtx ? vtx : kOne;
             const float* mat_rgb = (cctrl & 1) ? vc : d.matreg[ch];
             const float mat_a = (actrl & 1) ? vc[3] : d.matreg[ch][3];
-            const float* amb_rgb = ((cctrl >> 6) & 1) ? vc : d.ambreg[ch];
-            const float amb_a = ((actrl >> 6) & 1) ? vc[3] : d.ambreg[ch][3];
-            const float mat4[4] = {mat_rgb[0], mat_rgb[1], mat_rgb[2], mat_a};
-            const float amb4[4] = {amb_rgb[0], amb_rgb[1], amb_rgb[2], amb_a};
             if (d.active_lights == 0u) {
-                ch_col[ch][0] = mat4[0];
-                ch_col[ch][1] = mat4[1];
-                ch_col[ch][2] = mat4[2];
-                ch_col[ch][3] = mat4[3];
+                ch_col[ch][0] = mat_rgb[0];
+                ch_col[ch][1] = mat_rgb[1];
+                ch_col[ch][2] = mat_rgb[2];
+                ch_col[ch][3] = mat_a;
             } else {
+                const float* amb_rgb = ((cctrl >> 6) & 1) ? vc : d.ambreg[ch];
+                const float amb_a = ((actrl >> 6) & 1) ? vc[3] : d.ambreg[ch][3];
+                const float mat4[4] = {mat_rgb[0], mat_rgb[1], mat_rgb[2], mat_a};
+                const float amb4[4] = {amb_rgb[0], amb_rgb[1], amb_rgb[2], amb_a};
                 light_rgb_alpha(d, cctrl, actrl, view, nrm, amb4, mat4, ch_col[ch]);
             }
         }
@@ -807,13 +1111,28 @@ inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) 
     }
 
     // Texture coordinate generation
-    for (uint32_t i = 0; i < d.ntex; ++i) {
+    for (uint32_t i = 0; i < pdc.eval_ntex; ++i) {
         float* t = out.tc[i];
-        const uint32_t cfg = d.tex_cfg[i];
-        const bool stq = (cfg >> 1) & 1;
-        const uint32_t type = (cfg >> 4) & 7, src = (cfg >> 7) & 31;
-        if (type == 0u && src >= 5u && src <= 12u && !d.dual_tex && !stq) {
-            const float u = rv.tc[src - 5][0], v = rv.tc[src - 5][1];
+        const uint8_t tm = pdc.tex_mode[i];
+        if (__builtin_expect(tm == 2u, 1)) {
+            const uint8_t sidx = uint8_t(d.tg[i].src - 5u);
+            t[0] = rv.tc[sidx][0];
+            t[1] = rv.tc[sidx][1];
+            t[2] = 1.0f;
+            continue;
+        }
+        if (tm == 1u) {
+            const uint8_t sidx = uint8_t(d.tg[i].src - 5u);
+            const float u = rv.tc[sidx][0], v = rv.tc[sidx][1];
+            const float* m = pdc.tex_m[i];
+            t[0] = m[0] * u + m[1] * v + m[2];
+            t[1] = m[3] * u + m[4] * v + m[5];
+            t[2] = 1.0f;
+            continue;
+        }
+        const auto& tg = d.tg[i];
+        if (tg.simple_2d) {
+            const float u = rv.tc[tg.src - 5][0], v = rv.tc[tg.src - 5][1];
             const uint32_t mb = rv.tex_mtx[i] * 4u;
             t[0] = xf_float(mb) * u + xf_float(mb + 1) * v + xf_float(mb + 2) + xf_float(mb + 3);
             t[1] = xf_float(mb + 4) * u + xf_float(mb + 5) * v + xf_float(mb + 6) + xf_float(mb + 7);
@@ -821,25 +1140,25 @@ inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) 
             continue;
         }
         t[2] = 1.0f;
-        if (type == 2 || type == 3) {  // SRTG from color channel
-            const float* c = ch_col[type - 2];
+        if (tg.type == 2 || tg.type == 3) {  // SRTG from color channel
+            const float* c = ch_col[tg.type - 2];
             t[0] = c[0];
             t[1] = c[1];
             continue;
         }
-        if (type == 1) {  // emboss: reuse the source coordinate
-            const uint32_t s = (cfg >> 12) & 7;
+        if (tg.type == 1) {  // emboss: reuse the source coordinate
+            const uint32_t s = (d.tex_cfg[i] >> 12) & 7;
             t[0] = out.tc[s][0];
             t[1] = out.tc[s][1];
             continue;
         }
         float in[4] = {0, 0, 1, 1};
-        if (src == 0) { in[0] = rv.pos[0]; in[1] = rv.pos[1]; in[2] = rv.pos[2]; }
-        else if (src == 1) { in[0] = rv.nrm[0]; in[1] = rv.nrm[1]; in[2] = rv.nrm[2]; }
-        else if (src >= 5 && src <= 12) { in[0] = rv.tc[src - 5][0]; in[1] = rv.tc[src - 5][1]; in[2] = 1.0f; }
+        if (tg.src == 0) { in[0] = px; in[1] = py; in[2] = pz; }
+        else if (tg.src == 1) { in[0] = rv.nrm[0]; in[1] = rv.nrm[1]; in[2] = rv.nrm[2]; }
+        else if (tg.src >= 5 && tg.src <= 12) { in[0] = rv.tc[tg.src - 5][0]; in[1] = rv.tc[tg.src - 5][1]; in[2] = 1.0f; }
         float r[3] = {0, 0, 1};
-        mtx_row(rv.tex_mtx[i] * 4u, in, r, stq ? 3 : 2);
-        if (!stq) r[2] = 1.0f;
+        mtx_row(rv.tex_mtx[i] * 4u, in, r, tg.stq ? 3 : 2);
+        if (!tg.stq) r[2] = 1.0f;
         if (d.dual_tex) {  // dual texture transform
             const uint32_t post = d.tex_post[i];
             float q[4] = {r[0], r[1], r[2], 1.0f};
@@ -856,7 +1175,7 @@ inline void transform(const DrawCtx& d, const RawVertex& rv, gxgl::Vertex& out) 
         t[1] = r[1];
         t[2] = r[2];
     }
-    for (uint32_t i = d.ntex; i < 8; ++i) {
+    for (uint32_t i = pdc.eval_ntex; i < tc_limit; ++i) {
         out.tc[i][0] = 0.0f;
         out.tc[i][1] = 0.0f;
         out.tc[i][2] = 1.0f;
@@ -880,6 +1199,7 @@ const gxgl::DrawState& draw_state() {
     st.state_gen = g_bp_gen;
     st.tex.fill(gxgl::TexBinding{});
     st.num_stages = int((g_bp[0x00] >> 10) & 15) + 1;
+    uint32_t tc_limit = 0u;
     for (int i = 0; i < st.num_stages; ++i) {
         auto& s = st.stages[size_t(i)];
         s[0] = g_bp[0xC0 + i * 2];
@@ -888,14 +1208,23 @@ const gxgl::DrawState& draw_state() {
         s[2] = ord;
         const uint32_t ks = g_bp[0xF6 + i / 2];
         s[3] = (i & 1) ? (((ks >> 14) & 31) | (((ks >> 19) & 31) << 5)) : (((ks >> 4) & 31) | (((ks >> 9) & 31) << 5));
-        if ((ord >> 6) & 1) use_texmap(st, ord & 7);
+        if ((ord >> 6) & 1) {
+            use_texmap(st, ord & 7);
+            const uint32_t tc = ((ord >> 3) & 7u) + 1u;
+            if (tc > tc_limit) tc_limit = tc;
+        }
         st.ind_cmd[size_t(i)] = g_bp[0x10 + i];
     }
     st.num_ind = int((g_bp[0x00] >> 16) & 7);
     st.iref = g_bp[0x27];
     st.ind_ss = {g_bp[0x25], g_bp[0x26]};
     for (int k = 0; k < 9; ++k) st.ind_mtx[size_t(k)] = g_bp[0x06 + k];
-    for (int k = 0; k < st.num_ind && k < 4; ++k) use_texmap(st, (st.iref >> (6 * k)) & 7);
+    for (int k = 0; k < st.num_ind && k < 4; ++k) {
+        use_texmap(st, (st.iref >> (6 * k)) & 7);
+        const uint32_t tc = ((st.iref >> (6 * k + 3)) & 7u) + 1u;
+        if (tc > tc_limit) tc_limit = tc;
+    }
+    g_bp_tc_limit = tc_limit;
     st.regs = g_tev_regs;
     st.konst = g_konst;
     for (int t = 0; t < 4; ++t) {
@@ -963,6 +1292,16 @@ void expand_lines_points(uint32_t prim, const gxgl::Vertex* v, uint32_t count,
     }
 }
 
+inline size_t prim_est_idx(uint32_t prim, uint32_t count) {
+    switch (prim) {
+        case 0x80: case 0x88: return (count / 4u) * 6u;
+        case 0x90: return count - (count % 3u);
+        case 0x98: case 0xA0: return count >= 2u ? (count - 2u) * 3u : 0u;
+        case 0xA8: case 0xB0: case 0xB8: return size_t(count) * 6u;
+        default: return ~size_t(0);
+    }
+}
+
 void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
     const int vat = cmd & 7;
     const uint32_t prim = cmd & 0xF8;
@@ -972,11 +1311,191 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
         ++g_draws;
         return;
     }
+    static const long trace_frame = [] {
+        const char* e = std::getenv("SWA_TRACE_DRAW_FRAME");
+        return e ? std::atol(e) : -1L;
+    }();
+    static const bool trace_multi = std::getenv("SWA_TRACE_TEV_CONFIGS") != nullptr;
+    const bool do_trace = __builtin_expect(
+        (g_frames == g_trace_live_frame) || (trace_frame >= 0 && tracing_frame(trace_frame)) || trace_multi, 0);
+
+    // reused across draws: no allocation or zero-initialization per primitive
+    static VertexScratch in;
+    static std::vector<gxgl::Vertex> tris;
+
+    if (!do_trace) {
+        const bool is_lp = (prim >= 0xA8);
+        if (is_lp && (prim == 0xA8 || prim == 0xB0 || prim == 0xB8) && !gxgl::config().lines_points) return;
+        const size_t est_idx = prim_est_idx(prim, count);
+        if (est_idx == ~size_t(0)) {
+            log_once(prim, "primitive not rendered");
+            return;
+        }
+        ++g_draws;
+        if (est_idx == 0) return;
+
+        const VertexDesc& vd = get_vertex_desc(mem, vat);
+        const DrawCtx& dctx = make_draw_ctx();
+        const gxgl::DrawState& st_ref = draw_state();
+        const uint32_t tc_limit = g_bp_tc_limit;
+        const PerDrawCache& pdc = get_per_draw(vat, vd, dctx, tc_limit);
+
+        if (!is_lp) {
+            std::vector<gxgl::Vertex>* batch = nullptr;
+            std::vector<uint32_t>* idx_batch = nullptr;
+            if (!gxgl::batch_begin(mem, st_ref, count, est_idx, batch, idx_batch)) return;
+
+            const uint32_t base = uint32_t(batch->size());
+            batch->resize(base + count);
+            gxgl::Vertex* const verts = batch->data() + base;
+
+            static std::vector<uint8_t> v_oc;
+            if (v_oc.size() < count) v_oc.resize(count);
+            uint8_t* const oc_ptr = v_oc.data();
+
+            uint32_t kept = 0;
+            uint8_t all_oc = 0x1Fu, any_oc = 0u;
+            RawVertex rv;
+            init_raw_vertex(vd, rv);
+            for (uint32_t i = 0; i < count; ++i) {
+                g_skip_vertex = false;
+                decode_vertex_fast(mem, vd, p, rv, pdc.needed_attr_mask);
+                if (__builtin_expect(!g_skip_vertex, 1)) {
+                    gxgl::Vertex& dst = verts[kept];
+                    transform(dctx, pdc, rv, dst, tc_limit);
+                    const float cx = dst.pos[0], cy = dst.pos[1], cw = dst.pos[3];
+                    const uint8_t oc = uint8_t((cw <= 0.0f ? 1u : 0u) |
+                                               (cx < -cw ? 2u : 0u) | (cx > cw ? 4u : 0u) |
+                                               (cy < -cw ? 8u : 0u) | (cy > cw ? 16u : 0u));
+                    oc_ptr[kept++] = oc;
+                    all_oc &= oc;
+                    any_oc |= oc;
+                }
+            }
+            if (__builtin_expect(kept == 0 || all_oc != 0u, 0)) {
+                batch->resize(base);
+                return;
+            }
+            if (__builtin_expect(kept < count, 0)) {
+                batch->resize(base + kept);
+            }
+            const size_t kept_idx = (kept == count) ? est_idx : prim_est_idx(prim, kept);
+            if (kept_idx == 0) {
+                batch->resize(base);
+                return;
+            }
+
+            const size_t start_idx = idx_batch->size();
+            idx_batch->resize(start_idx + kept_idx);
+            uint32_t* ip = idx_batch->data() + start_idx;
+            uint32_t* const ip0 = ip;
+
+            if (any_oc == 0u) {
+                // Entire draw is inside the clip frustum: zero per-triangle culling overhead
+                const auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
+                    ip[0] = base + a;
+                    ip[1] = base + b;
+                    ip[2] = base + c;
+                    ip += 3;
+                };
+                switch (prim) {
+                    case 0x80: case 0x88:
+                        for (uint32_t i = 0; i + 3 < kept; i += 4) {
+                            emit(i, i + 1, i + 2);
+                            emit(i, i + 2, i + 3);
+                        }
+                        break;
+                    case 0x90:
+                        for (uint32_t i = 0; i < kept_idx; i += 3) emit(i, i + 1, i + 2);
+                        break;
+                    case 0x98:
+                        for (uint32_t i = 2; i < kept; ++i) {
+                            if (i & 1) emit(i - 1, i - 2, i);
+                            else emit(i - 2, i - 1, i);
+                        }
+                        break;
+                    case 0xA0:
+                        for (uint32_t i = 2; i < kept; ++i) emit(0, i - 1, i);
+                        break;
+                }
+            } else {
+                const auto tri_b = [&](uint32_t a, uint32_t b, uint32_t c) {
+                    if ((oc_ptr[a] & oc_ptr[b] & oc_ptr[c]) != 0u) return;
+                    ip[0] = base + a;
+                    ip[1] = base + b;
+                    ip[2] = base + c;
+                    ip += 3;
+                };
+                switch (prim) {
+                    case 0x80: case 0x88:
+                        for (uint32_t i = 0; i + 3 < kept; i += 4) {
+                            tri_b(i, i + 1, i + 2);
+                            tri_b(i, i + 2, i + 3);
+                        }
+                        break;
+                    case 0x90:
+                        for (uint32_t i = 0; i < kept_idx; i += 3) tri_b(i, i + 1, i + 2);
+                        break;
+                    case 0x98:
+                        for (uint32_t i = 2; i < kept; ++i) {
+                            if (i & 1) tri_b(i - 1, i - 2, i);
+                            else tri_b(i - 2, i - 1, i);
+                        }
+                        break;
+                    case 0xA0:
+                        for (uint32_t i = 2; i < kept; ++i) tri_b(0, i - 1, i);
+                        break;
+                }
+            }
+            const size_t added = size_t(ip - ip0);
+            idx_batch->resize(start_idx + added);
+            if (added == 0) {
+                batch->resize(base);
+            } else if (post::needs_depth(gxgl::config()) && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1)) {
+                gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
+                                      xf_float(0x101F), added);
+            }
+            return;
+        }
+
+        // Lines & points path (<0.1% of draws): decode to scratch then expand to screen-space quads
+        in.ensure(count);
+        uint32_t kept = 0;
+        RawVertex rv;
+        init_raw_vertex(vd, rv);
+        for (uint32_t i = 0; i < count; ++i) {
+            g_skip_vertex = false;
+            decode_vertex_fast(mem, vd, p, rv, pdc.needed_attr_mask);
+            if (!g_skip_vertex) transform(dctx, pdc, rv, in[kept++], tc_limit);
+        }
+        if (kept == 0) return;
+
+        gxgl::DrawState st_lp;
+        const gxgl::DrawState* st_ptr = &st_ref;
+        if (st_ref.cull != 0) {
+            st_lp = st_ref;
+            st_lp.cull = 0;
+            st_lp.state_gen = 0;
+            st_ptr = &st_lp;
+        }
+        std::vector<gxgl::Vertex>* batch = nullptr;
+        std::vector<uint32_t>* idx_batch = nullptr;
+        if (!gxgl::batch_begin(mem, *st_ptr, kept * 4u, size_t(kept) * 6u, batch, idx_batch)) return;
+        const size_t start_idx = idx_batch->size();
+        expand_lines_points(prim, in.data(), kept, *batch, idx_batch);
+        const size_t added = idx_batch->size() - start_idx;
+        if (added > 0 && post::needs_depth(gxgl::config()) && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
+            gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
+                                  xf_float(0x101F), added);
+        return;
+    }
+
     const VertexDesc& vd = get_vertex_desc(mem, vat);
     if (g_frames == g_trace_live_frame && count > 0) {  // matrix / raw vertex dump when the matrix slot changes
         static uint32_t last_mtx = ~0u, last_proj = ~0u;
         const uint8_t* q = p;
-        RawVertex rv{};
+        RawVertex rv;
+        init_raw_vertex(vd, rv);
         decode_vertex_fast(mem, vd, q, rv);
         if (rv.pn_mtx != last_mtx || g_xf[0x1020] != last_proj) {
             last_mtx = rv.pn_mtx;
@@ -989,98 +1508,18 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
             std::printf("\n");
         }
     }
-    // reused across draws: no allocation or zero-initialization per primitive
-    static VertexScratch in;
-    static std::vector<gxgl::Vertex> tris;
     const DrawCtx& dctx = make_draw_ctx();
+    const PerDrawCache pdc = make_per_draw(vd, dctx, 8u);
     in.ensure(count);
     uint32_t kept = 0;
-    RawVertex rv{};
+    RawVertex rv;
+    init_raw_vertex(vd, rv);
     for (uint32_t i = 0; i < count; ++i) {
         g_skip_vertex = false;
-        decode_vertex_fast(mem, vd, p, rv);
-        if (!g_skip_vertex) transform(dctx, rv, in[kept++]);
+        decode_vertex_fast(mem, vd, p, rv, pdc.needed_attr_mask);
+        if (!g_skip_vertex) transform(dctx, pdc, rv, in[kept++], 8u);
     }
     count = kept;
-    static const long trace_frame = [] {
-        const char* e = std::getenv("SWA_TRACE_DRAW_FRAME");
-        return e ? std::atol(e) : -1L;
-    }();
-    static const bool trace_multi = std::getenv("SWA_TRACE_TEV_CONFIGS") != nullptr;
-    const bool do_trace = (g_frames == g_trace_live_frame) || (trace_frame >= 0 && tracing_frame(trace_frame)) || trace_multi;
-
-    if (!do_trace) {
-        if ((prim == 0xA8 || prim == 0xB0 || prim == 0xB8) && !gxgl::config().lines_points) return;
-        size_t est_idx = 0;
-        switch (prim) {
-            case 0x80: case 0x88: est_idx = (count / 4u) * 6u; break;
-            case 0x90: est_idx = count - (count % 3u); break;
-            case 0x98: case 0xA0: est_idx = count >= 2 ? (count - 2u) * 3u : 0u; break;
-            case 0xA8: case 0xB0: case 0xB8: est_idx = count * 6u; break;
-            default: log_once(prim, "primitive not rendered"); return;
-        }
-        ++g_draws;
-        if (est_idx == 0) return;
-        const bool is_lp = (prim >= 0xA8);
-        gxgl::DrawState st_lp;
-        const gxgl::DrawState& st_ref = draw_state();
-        const gxgl::DrawState* st_ptr = &st_ref;
-        if (is_lp && st_ref.cull != 0) {
-            st_lp = st_ref;
-            st_lp.cull = 0;
-            st_lp.state_gen = 0;
-            st_ptr = &st_lp;
-        }
-        std::vector<gxgl::Vertex>* batch = nullptr;
-        std::vector<uint32_t>* idx_batch = nullptr;
-        if (!gxgl::batch_begin(mem, *st_ptr, is_lp ? count * 4u : count, est_idx, batch, idx_batch)) return;
-        const size_t start_idx = idx_batch->size();
-        if (!is_lp) {
-            const uint32_t base = uint32_t(batch->size());
-            batch->insert(batch->end(), in.data(), in.data() + count);
-            const auto offscreen_tri = [](const gxgl::Vertex& a, const gxgl::Vertex& b, const gxgl::Vertex& c) {
-                const float wa = a.pos[3], wb = b.pos[3], wc = c.pos[3];
-                return (wa <= 0.0f && wb <= 0.0f && wc <= 0.0f) ||
-                       (a.pos[0] < -wa && b.pos[0] < -wb && c.pos[0] < -wc) ||
-                       (a.pos[0] > wa && b.pos[0] > wb && c.pos[0] > wc) ||
-                       (a.pos[1] < -wa && b.pos[1] < -wb && c.pos[1] < -wc) ||
-                       (a.pos[1] > wa && b.pos[1] > wb && c.pos[1] > wc);
-            };
-            const auto tri_b = [&](uint32_t a, uint32_t b, uint32_t c) {
-                if (offscreen_tri(in[a], in[b], in[c])) return;
-                idx_batch->push_back(base + a);
-                idx_batch->push_back(base + b);
-                idx_batch->push_back(base + c);
-            };
-            switch (prim) {
-                case 0x80: case 0x88:
-                    for (uint32_t i = 0; i + 3 < count; i += 4) {
-                        tri_b(i, i + 1, i + 2);
-                        tri_b(i, i + 2, i + 3);
-                    }
-                    break;
-                case 0x90:
-                    for (uint32_t i = 0; i < est_idx; i += 3) tri_b(i, i + 1, i + 2);
-                    break;
-                case 0x98:
-                    for (uint32_t i = 2; i < count; ++i) {
-                        if (i & 1) tri_b(i - 1, i - 2, i);
-                        else tri_b(i - 2, i - 1, i);
-                    }
-                    break;
-                case 0xA0:
-                    for (uint32_t i = 2; i < count; ++i) tri_b(0, i - 1, i);
-                    break;
-            }
-        } else {
-            expand_lines_points(prim, in.data(), count, *batch, idx_batch);
-        }
-        const size_t added = idx_batch->size() - start_idx;
-        if (added > 0 && post::needs_depth(gxgl::config()) && g_xf[0x1026] == 0 && ((g_bp[0x40] >> 4) & 1))
-            gxgl::note_projection(xf_float(0x1020), xf_float(0x1022), xf_float(0x1024), xf_float(0x1025), xf_float(0x101C),
-                                  xf_float(0x101F), added);
-        return;
-    }
 
     const bool do_cull = (cull_mode == 1u || cull_mode == 2u);
     const bool cull_flip = (cull_cfg == 2);
@@ -1216,11 +1655,12 @@ void draw(WiiMemory& mem, uint8_t cmd, const uint8_t* p, uint32_t count) {
 
 // Parses commands from p[0..n); returns how many bytes were consumed (stops at an incomplete one).
 size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
+    const bool do_trace = trace();
     size_t i = 0;
     while (i < n) {
         const uint8_t cmd = p[i];
         const size_t left = n - i;
-        if (trace() && cmd != 0x00) {
+        if (__builtin_expect(do_trace && cmd != 0x00, 0)) {
             static unsigned slot = 0;
             RecentCmd& rc = g_recent_cmds[slot++ % 12];
             rc.pos = i;
@@ -1233,7 +1673,7 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
         } else if (cmd == 0x08) {
             if (left < 6) break;
             cp_write(p[i + 1], be32(p + i + 2));
-            if (g_frames == g_trace_live_frame) std::printf("  [cmd d%d] CP %02X = %08X\n", depth, p[i + 1], be32(p + i + 2));
+            if (__builtin_expect(g_frames == g_trace_live_frame, 0)) std::printf("  [cmd d%d] CP %02X = %08X\n", depth, p[i + 1], be32(p + i + 2));
             i += 6;
         } else if (cmd == 0x10) {
             if (left < 5) break;
@@ -1241,7 +1681,7 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
             const uint32_t cnt = ((h >> 16) & 15) + 1, addr = h & 0xFFFF;
             if (left < 5 + cnt * 4) break;
             for (uint32_t k = 0; k < cnt; ++k) xf_write(addr + k, be32(p + i + 5 + k * 4));
-            if (g_frames == g_trace_live_frame) std::printf("  [cmd d%d] XF %04X x%u first %.4g\n", depth, addr, cnt, xf_float(addr));
+            if (__builtin_expect(g_frames == g_trace_live_frame, 0)) std::printf("  [cmd d%d] XF %04X x%u first %.4g\n", depth, addr, cnt, xf_float(addr));
             i += 5 + cnt * 4;
         } else if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) {
             if (left < 5) break;
@@ -1257,13 +1697,13 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
                     else log_once(0x20000u | (src >> 16), "XF indexed load from an unmapped address, page");
                 }
             }
-            if (g_frames == g_trace_live_frame) std::printf("  [cmd d%d] XFIDX %02X idx %u addr %03X x%u src %08X first %.4g\n", depth, cmd, index, addr, size, src, xf_float(addr));
+            if (__builtin_expect(g_frames == g_trace_live_frame, 0)) std::printf("  [cmd d%d] XFIDX %02X idx %u addr %03X x%u src %08X first %.4g\n", depth, cmd, index, addr, size, src, xf_float(addr));
             i += 5;
         } else if (cmd == 0x40) {
             if (left < 9) break;
             const uint32_t addr = to_virtual(be32(p + i + 1)), size = be32(p + i + 5);
             i += 9;
-            if (g_frames == g_trace_live_frame) std::printf("  [cmd d%d] CALL_DL %08X size %u\n", depth, addr, size);
+            if (__builtin_expect(g_frames == g_trace_live_frame, 0)) std::printf("  [cmd d%d] CALL_DL %08X size %u\n", depth, addr, size);
             if (const uint8_t* dl = mem.translate(addr, size); dl && depth < 4) run(mem, dl, size, depth + 1);
         } else if (cmd == 0x61) {
             if (left < 5) break;
@@ -1275,7 +1715,7 @@ size_t run(WiiMemory& mem, const uint8_t* p, size_t n, int depth) {
             const uint32_t vsize = vertex_size(cmd & 7);
             const size_t need = 3 + size_t(count) * vsize;
             if (left < need) break;
-            if (trace()) {
+            if (__builtin_expect(do_trace, 0)) {
                 static unsigned slot = 0;
                 g_recent[slot++ % 6] = {cmd, depth, count, vsize, g_cp[0x50], g_cp[0x60],
                                         g_cp[0x70 + (cmd & 7)], g_cp[0x80 + (cmd & 7)], g_cp[0x90 + (cmd & 7)]};
@@ -1316,7 +1756,7 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
     // SWA_PIPE_WATCH=0xVALUE: guest back chain of the code writing that word to the FIFO
     static const uint32_t pipe_watch = [] { const char* e = std::getenv("SWA_PIPE_WATCH"); return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u; }();
     static int watch_hits = 0;
-    if (pipe_watch && size == 4 && value == pipe_watch && watch_hits < 6 && g_current_ctx) {
+    if (__builtin_expect(pipe_watch != 0u && size == 4 && value == pipe_watch && watch_hits < 6 && g_current_ctx != nullptr, 0)) {
         ++watch_hits;
         const PPCContext& c = *g_current_ctx;
         std::printf("  [pipe-watch] %08X written, lr=%08X chain:", value, c.lr);
@@ -1375,7 +1815,7 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
         std::memcpy(reg, &nv_be, 4);
         const uint32_t gp_base = ((uint32_t(be16(cp + 2)) << 16) | be16(cp)) & 0x03FFFFE0u;
         static const bool trace_fifo = std::getenv("SWA_TRACE_FIFO") != nullptr;
-        if (trace_fifo) {
+        if (__builtin_expect(trace_fifo, 0)) {
             static uint32_t seg_base = ~0u, seg_gp = ~0u, seg_bytes = 0, seg_start = 0, logged = 0;
             if (base != seg_base || gp_base != seg_gp) {
                 if (logged < 4000)
@@ -1395,7 +1835,7 @@ void pipe_write(WiiMemory& mem, uint32_t value, uint32_t size) {
     // SWA_GX_EAGER=1 (with SWA_GX_SYNC=1): decode right after every write, so indexed matrix loads read
     // guest memory as soon as the command is issued (diagnosis of late palette reads)
     static const bool eager = std::getenv("SWA_GX_EAGER") != nullptr;
-    if (eager || g_stage.size() >= kStageKick) kick(mem);
+    if (__builtin_expect(eager || g_stage.size() >= kStageKick, 0)) kick(mem);
 }
 
 }  // namespace
@@ -1423,9 +1863,13 @@ void process(WiiMemory& mem) {
     if (g_read == g_fifo.size()) {
         g_fifo.clear();
         g_read = 0;
-    } else if (g_read > (1u << 22)) {
-        g_fifo.erase(g_fifo.begin(), g_fifo.begin() + std::ptrdiff_t(g_read));
-        g_read = 0;
+    } else {
+        const size_t rem = g_fifo.size() - g_read;
+        if ((rem <= 4096u && g_read >= 65536u) || g_read > (1u << 20)) {
+            std::memmove(g_fifo.data(), g_fifo.data() + g_read, rem);
+            g_fifo.resize(rem);
+            g_read = 0;
+        }
     }
     g_processing = false;
 }
@@ -1454,26 +1898,31 @@ void kick(WiiMemory& mem) {
         g_stage.clear();
         return;
     }
+    bool was_empty = false;
     {
         std::unique_lock lk(g_queue_mutex);
-        g_queue_cv.wait(lk, [] { return g_queue.size() < kQueueMax; });
+        if (__builtin_expect(g_queue.size() >= kQueueMax, 0))
+            g_queue_cv.wait(lk, [] { return g_queue.size() < kQueueMax; });
+        was_empty = g_queue.empty();
         g_queue.insert(g_queue.end(), g_stage.data(), g_stage.data() + g_stage.size());
     }
     g_stage.clear();
-    g_queue_cv.notify_all();
+    if (was_empty) g_queue_cv.notify_one();
 }
 
 [[noreturn]] void gx_thread_main(WiiMemory* mem) {
     gxgl::acquire_context();
     std::vector<uint8_t> bytes;
-    bytes.reserve(kQueueMax * 2);
+    bytes.reserve(kQueueMax + kStageKick * 4);
     for (;;) {
+        bool was_full = false;
         {
             std::unique_lock lk(g_queue_mutex);
             g_queue_cv.wait(lk, [] { return !g_queue.empty(); });
+            was_full = g_queue.size() >= kQueueMax;
             bytes.swap(g_queue);
         }
-        g_queue_cv.notify_all();  // room for the CPU again
+        if (was_full) g_queue_cv.notify_one();  // room for the CPU again
         decode_pending(*mem, bytes.data(), bytes.size());
         bytes.clear();
     }
@@ -1485,7 +1934,7 @@ bool live_trace_active() { return g_frames == g_trace_live_frame; }
 unsigned long long frame_count() { return g_frames; }
 
 void init(WiiMemory& mem) {
-    g_fifo.reserve(1u << 23);
+    g_fifo.reserve(1u << 21);
     g_bp[0x41] = 0x18;  // color/alpha update
     g_bp[0x40] = 0x17;
     gxgl::init();
@@ -1496,7 +1945,7 @@ void init(WiiMemory& mem) {
     g_threaded = std::getenv("SWA_GX_SYNC") == nullptr;
     if (g_threaded) {
         gxgl::release_context();  // the GL context now belongs to the GX thread
-        g_queue.reserve(kQueueMax * 2);
+        g_queue.reserve(kQueueMax + kStageKick * 4);
         std::thread(gx_thread_main, &mem).detach();
     } else {
         sched_set_switch_hook(&gxgl::release_context);

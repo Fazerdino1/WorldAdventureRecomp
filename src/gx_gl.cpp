@@ -6,6 +6,7 @@
 #include "gl_api.hpp"
 #include "gx_post.hpp"
 #include "input_remap.hpp"
+#include "logger.hpp"
 #include "memory.hpp"
 #include "ui_graphics_menu.hpp"
 
@@ -27,6 +28,7 @@
 #include <deque>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 #include <map>
@@ -102,6 +104,7 @@ bool g_ready = false;
 bool g_failed = false;
 bool g_quit = false;
 int g_scale = 2;
+int g_hud_scale = 2;
 int g_fullscreen = 0;
 
 enum ProgKind {
@@ -127,7 +130,45 @@ uint64_t g_perf_tris = 0;
 uint64_t g_frame_batches = 0;
 uint64_t g_frame_tris = 0;
 uint64_t g_perf_prog[PROG_COUNT] = {};
+
+struct FrameDiag {
+    uint32_t new_tex = 0;
+    uint32_t hd_up = 0;
+    uint32_t xbr_up = 0;
+    uint32_t mip_up = 0;
+    uint32_t efb_copies = 0;
+    uint32_t msaa_resolves = 0;
+    uint32_t vbo_wraps = 0;
+    uint32_t evictions = 0;
+};
+FrameDiag g_fdiag{};
+FrameDiag g_sdiag{};
+
+struct SessionDiag {
+    std::chrono::steady_clock::time_point start_tp = std::chrono::steady_clock::now();
+    uint64_t gp_secs = 0;
+    uint64_t gp_secs_ge59 = 0;
+    double gp_fps_sum = 0.0;
+    double gp_min_fps = 1e9;
+    uint64_t peak_batches = 0;
+    uint64_t peak_tris = 0;
+    size_t peak_vram_bytes = 0;
+    uint64_t spikes_total = 0;
+    uint64_t spikes_dvd = 0;
+    uint64_t spikes_guest = 0;
+    uint64_t spikes_gpu = 0;
+    uint64_t spikes_gx_cpu = 0;
+    uint64_t spikes_tex = 0;
+    uint64_t spikes_vbo = 0;
+    uint64_t spikes_swap = 0;
+    uint64_t spikes_other = 0;
+    uint64_t gl_errors = 0;
+    bool summary_logged = false;
+};
+SessionDiag g_session{};
 constexpr int kNumVbos = 4;
+constexpr size_t kVboCapacityVerts = 262144;
+constexpr size_t kEboCapacityIdx = 786432;
 GLuint g_vaos[kNumVbos] = {};
 GLuint g_vbos[kNumVbos] = {};
 GLuint g_ebos[kNumVbos] = {};
@@ -146,9 +187,14 @@ GLuint g_efb_fbo = 0, g_efb_color = 0, g_efb_depth = 0;
 GLuint g_resolve_fbo = 0, g_ms_color = 0, g_ms_depth = 0;
 int g_samples = 1, g_max_samples = 1;
 bool g_efb_msaa_attached = false;
+bool g_efb_resolve_dirty = true;
+bool g_efb_depth_resolved = false;
+int g_efb_res_x0 = 0, g_efb_res_y0 = 0, g_efb_res_x1 = 0, g_efb_res_y1 = 0;
 int g_cur_swap_interval = 1;
 int g_tear_supported = -1;  // -1 untested, 0 unsupported, 1 supported
 uint64_t g_frame_cpu_ns = 0;
+std::chrono::steady_clock::time_point g_frame_first_draw_tp;
+bool g_frame_has_draw_tp = false;
 constexpr int kGpuQuerySlots = 4;
 struct GpuFrameQuery {
     GLuint q[2] = {0, 0};
@@ -232,12 +278,13 @@ vec4 swizzle(vec4 c, uvec4 s) {
 }
 
 vec4 sample_cr(sampler2D tex, vec2 uv) {
-    if ((u_cr_enable & 1) == 0) return texture(tex, uv);
     vec2 ts = vec2(textureSize(tex, 0));
-    vec2 fw = fwidth(uv * ts);
-    if (max(fw.x, fw.y) >= 0.70 || min(ts.x, ts.y) < 4.0) return texture(tex, uv);
+    vec2 uv_ts = uv * ts;
+    vec2 fw = fwidth(uv_ts);
+    float fw_thresh = ((u_cr_enable & 4) != 0) ? 0.70 : 0.40;
+    if (max(fw.x, fw.y) >= fw_thresh || min(ts.x, ts.y) < 4.0) return texture(tex, uv);
     vec2 inv_ts = 1.0 / ts;
-    vec2 p = uv * ts - 0.5;
+    vec2 p = uv_ts - 0.5;
     vec2 f = fract(p);
     vec2 fp = p - f;
     vec2 f2 = f * f;
@@ -280,6 +327,7 @@ vec4 sample_map_raw(uint map, vec2 st) {
 }
 
 vec4 sample_map(uint map, vec2 st) {
+    if ((u_cr_enable & 1) == 0) return sample_map_raw(map, st);
     switch (map) {
         case 0u: return sample_cr(u_tex[0], st);
         case 1u: return sample_cr(u_tex[1], st);
@@ -412,10 +460,17 @@ void main() {
             } else if (u_num_ind > 0) {
                 tevcoord = st * u_texsize[ord & 7u];
             }
-            if (need_tex) tex = sample_map(ord & 7u, st);
+            if (need_tex) {
+                bool use_cr = ((u_cr_enable & 1) != 0) && (i == 0 || (u_cr_enable & 4) != 0);
+                tex = use_cr ? sample_map(ord & 7u, st) : sample_map_raw(ord & 7u, st);
+            }
         }
 #else
-        if (need_tex) tex = sample_map(ord & 7u, proj_tc((ord >> 3) & 7u));
+        if (need_tex) {
+            bool use_cr = ((u_cr_enable & 1) != 0) && (i == 0 || (u_cr_enable & 4) != 0);
+            vec2 st = proj_tc((ord >> 3) & 7u);
+            tex = use_cr ? sample_map(ord & 7u, st) : sample_map_raw(ord & 7u, st);
+        }
 #endif
         uint chan = (ord >> 7) & 7u;
         vec4 ras = chan == 0u ? v_col0 : (chan == 1u ? v_col1 : vec4(0.0));
@@ -489,8 +544,9 @@ void main() {
             float aa_fade = 1.0 - smoothstep(0.18, 0.45, grad_mag);
             float b_eff = u_bump_str * bump_fade * aa_fade;
             vec2 g = clamp(grad, vec2(-0.14), vec2(0.14));
-            vec3 bn = normalize(vec3(-g.x * 3.0 * b_eff, -g.y * 3.0 * b_eff, 1.0));
-            float blit_l = dot(bn, normalize(vec3(0.35, 0.75, 0.55)));
+            float gx = -g.x * 3.0 * b_eff, gy = -g.y * 3.0 * b_eff;
+            float inv_n = inversesqrt(gx * gx + gy * gy + 1.0);
+            float blit_l = (gx * 0.3522 + gy * 0.7547 + 0.5535) * inv_n;
             outc.rgb *= clamp(mix(1.0, blit_l * 1.08, b_eff * 0.32), 0.90, 1.10);
         }
     }
@@ -603,12 +659,13 @@ float tev_a_in(uint sel, vec4 R0, vec4 tex, vec4 ras, uint ks) {
     }
 }
 vec4 sample_cr(sampler2D tex, vec2 uv) {
-    if ((u_cr_enable & 1) == 0) return texture(tex, uv);
     vec2 ts = vec2(textureSize(tex, 0));
-    vec2 fw = fwidth(uv * ts);
-    if (max(fw.x, fw.y) >= 0.70 || min(ts.x, ts.y) < 4.0) return texture(tex, uv);
+    vec2 uv_ts = uv * ts;
+    vec2 fw = fwidth(uv_ts);
+    float fw_thresh = ((u_cr_enable & 4) != 0) ? 0.70 : 0.40;
+    if (max(fw.x, fw.y) >= fw_thresh || min(ts.x, ts.y) < 4.0) return texture(tex, uv);
     vec2 inv_ts = 1.0 / ts;
-    vec2 p = uv * ts - 0.5;
+    vec2 p = uv_ts - 0.5;
     vec2 f = fract(p);
     vec2 fp = p - f;
     vec2 f2 = f * f;
@@ -641,7 +698,7 @@ void main() {
     vec4 tex = vec4(1.0);
     if (((ord >> 6) & 1u) != 0u) {
         vec2 st = v_tc0.z != 0.0 ? v_tc0.xy / v_tc0.z : v_tc0.xy;
-        tex = sample_cr(u_tex0, st);
+        tex = ((u_cr_enable & 1) != 0) ? sample_cr(u_tex0, st) : texture(u_tex0, st);
     }
     uint chan = (ord >> 7) & 7u;
     vec4 ras = chan == 0u ? v_col0 : vec4(0.0);
@@ -685,8 +742,9 @@ void main() {
             float aa_fade = 1.0 - smoothstep(0.18, 0.45, grad_mag);
             float b_eff = u_bump_str * bump_fade * aa_fade;
             vec2 g = clamp(grad, vec2(-0.14), vec2(0.14));
-            vec3 bn = normalize(vec3(-g.x * 3.0 * b_eff, -g.y * 3.0 * b_eff, 1.0));
-            float blit_l = dot(bn, normalize(vec3(0.35, 0.75, 0.55)));
+            float gx = -g.x * 3.0 * b_eff, gy = -g.y * 3.0 * b_eff;
+            float inv_n = inversesqrt(gx * gx + gy * gy + 1.0);
+            float blit_l = (gx * 0.3522 + gy * 0.7547 + 0.5535) * inv_n;
             outc.rgb *= clamp(mix(1.0, blit_l * 1.08, b_eff * 0.32), 0.90, 1.10);
         }
     }
@@ -779,16 +837,16 @@ bool alpha_test(uint comp, float a, float ref) {
 const float kBias[4] = float[4](0.0, 0.5, -0.5, 0.0);
 const float kScale[4] = float[4](1.0, 2.0, 4.0, 0.5);
 
-vec3 tev_c_in(uint sel, vec4 R[4], vec4 tex, vec4 ras, uint ks) {
+vec3 tev_c_in(uint sel, vec4 R0, vec4 R1, vec4 R2, vec4 R3, vec4 tex, vec4 ras, uint ks) {
     switch (sel) {
-        case 0u: return R[0].rgb;
-        case 1u: return vec3(R[0].a);
-        case 2u: return R[1].rgb;
-        case 3u: return vec3(R[1].a);
-        case 4u: return R[2].rgb;
-        case 5u: return vec3(R[2].a);
-        case 6u: return R[3].rgb;
-        case 7u: return vec3(R[3].a);
+        case 0u: return R0.rgb;
+        case 1u: return vec3(R0.a);
+        case 2u: return R1.rgb;
+        case 3u: return vec3(R1.a);
+        case 4u: return R2.rgb;
+        case 5u: return vec3(R2.a);
+        case 6u: return R3.rgb;
+        case 7u: return vec3(R3.a);
         case 8u: return tex.rgb;
         case 9u: return vec3(tex.a);
         case 10u: return ras.rgb;
@@ -799,12 +857,12 @@ vec3 tev_c_in(uint sel, vec4 R[4], vec4 tex, vec4 ras, uint ks) {
         default: return vec3(0.0);
     }
 }
-float tev_a_in(uint sel, vec4 R[4], vec4 tex, vec4 ras, uint ks) {
+float tev_a_in(uint sel, vec4 R0, vec4 R1, vec4 R2, vec4 R3, vec4 tex, vec4 ras, uint ks) {
     switch (sel) {
-        case 0u: return R[0].a;
-        case 1u: return R[1].a;
-        case 2u: return R[2].a;
-        case 3u: return R[3].a;
+        case 0u: return R0.a;
+        case 1u: return R1.a;
+        case 2u: return R2.a;
+        case 3u: return R3.a;
         case 4u: return tex.a;
         case 5u: return ras.a;
         case 6u: return konst_a((ks >> 5) & 31u);
@@ -812,12 +870,13 @@ float tev_a_in(uint sel, vec4 R[4], vec4 tex, vec4 ras, uint ks) {
     }
 }
 vec4 sample_cr(sampler2D tex, vec2 uv) {
-    if ((u_cr_enable & 1) == 0) return texture(tex, uv);
     vec2 ts = vec2(textureSize(tex, 0));
-    vec2 fw = fwidth(uv * ts);
-    if (max(fw.x, fw.y) >= 0.70 || min(ts.x, ts.y) < 4.0) return texture(tex, uv);
+    vec2 uv_ts = uv * ts;
+    vec2 fw = fwidth(uv_ts);
+    float fw_thresh = ((u_cr_enable & 4) != 0) ? 0.70 : 0.40;
+    if (max(fw.x, fw.y) >= fw_thresh || min(ts.x, ts.y) < 4.0) return texture(tex, uv);
     vec2 inv_ts = 1.0 / ts;
-    vec2 p = uv * ts - 0.5;
+    vec2 p = uv_ts - 0.5;
     vec2 f = fract(p);
     vec2 fp = p - f;
     vec2 f2 = f * f;
@@ -846,8 +905,8 @@ vec4 sample_cr(sampler2D tex, vec2 uv) {
     return clamp(res, mn, mx);
 }
 void main() {
-    vec4 R[4] = vec4[4](u_regs[0], u_regs[1], u_regs[2], u_regs[3]);
-    vec4 outc = R[0];
+    vec4 R0 = u_regs[0], R1 = u_regs[1], R2 = u_regs[2], R3 = u_regs[3];
+    vec4 outc = R0;
     for (int i = 0; i < 2; ++i) {
         uint cenv = u_stage[i].x, aenv = u_stage[i].y, ord = u_stage[i].z, ks = u_stage[i].w;
         vec4 tex = vec4(1.0);
@@ -855,30 +914,33 @@ void main() {
             uint tm = ord & 7u, tc = (ord >> 3) & 7u;
             vec3 raw_tc = tc == 0u ? v_tc0 : v_tc1;
             vec2 st = raw_tc.z != 0.0 ? raw_tc.xy / raw_tc.z : raw_tc.xy;
-            vec4 smp = (tm == 0u) ? sample_cr(u_tex[0], st) : sample_cr(u_tex[1], st);
+            bool use_cr = ((u_cr_enable & 1) != 0) && (i == 0 || (u_cr_enable & 4) != 0);
+            vec4 smp;
+            if (use_cr) smp = (tm == 0u) ? sample_cr(u_tex[0], st) : sample_cr(u_tex[1], st);
+            else smp = (tm == 0u) ? texture(u_tex[0], st) : texture(u_tex[1], st);
             tex = apply_swap(smp, (aenv >> 2) & 3u);
         }
         uint chan = (ord >> 7) & 7u;
         vec4 ras = chan == 0u ? apply_swap(v_col0, aenv & 3u) : chan == 1u ? apply_swap(v_col1, aenv & 3u) : vec4(0.0);
-        vec3 ca = clamp(tev_c_in((cenv >> 12) & 15u, R, tex, ras, ks), 0.0, 1.0);
-        vec3 cb = clamp(tev_c_in((cenv >> 8) & 15u, R, tex, ras, ks), 0.0, 1.0);
-        vec3 cc = clamp(tev_c_in((cenv >> 4) & 15u, R, tex, ras, ks), 0.0, 1.0);
-        vec3 cd = tev_c_in(cenv & 15u, R, tex, ras, ks);
+        vec3 ca = clamp(tev_c_in((cenv >> 12) & 15u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        vec3 cb = clamp(tev_c_in((cenv >> 8) & 15u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        vec3 cc = clamp(tev_c_in((cenv >> 4) & 15u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        vec3 cd = tev_c_in(cenv & 15u, R0, R1, R2, R3, tex, ras, ks);
         uint cbias = (cenv >> 16) & 3u, csub = (cenv >> 18) & 1u, cclamp = (cenv >> 19) & 1u, cscale = (cenv >> 20) & 3u;
         vec3 cres = (cd + (csub != 0u ? -mix(ca, cb, cc) : mix(ca, cb, cc)) + kBias[cbias]) * kScale[cscale];
         cres = cclamp != 0u ? clamp(cres, 0.0, 1.0) : clamp(cres, -4.0, 4.0);
         uint cdst = (cenv >> 22) & 3u;
-        float aa = clamp(tev_a_in((aenv >> 13) & 7u, R, tex, ras, ks), 0.0, 1.0);
-        float ab = clamp(tev_a_in((aenv >> 10) & 7u, R, tex, ras, ks), 0.0, 1.0);
-        float ac = clamp(tev_a_in((aenv >> 7) & 7u, R, tex, ras, ks), 0.0, 1.0);
-        float ad = tev_a_in((aenv >> 4) & 7u, R, tex, ras, ks);
+        float aa = clamp(tev_a_in((aenv >> 13) & 7u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        float ab = clamp(tev_a_in((aenv >> 10) & 7u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        float ac = clamp(tev_a_in((aenv >> 7) & 7u, R0, R1, R2, R3, tex, ras, ks), 0.0, 1.0);
+        float ad = tev_a_in((aenv >> 4) & 7u, R0, R1, R2, R3, tex, ras, ks);
         uint abias = (aenv >> 16) & 3u, asub = (aenv >> 18) & 1u, aclamp = (aenv >> 19) & 1u, ascale = (aenv >> 20) & 3u;
         float ares = (ad + (asub != 0u ? -mix(aa, ab, ac) : mix(aa, ab, ac)) + kBias[abias]) * kScale[ascale];
         ares = aclamp != 0u ? clamp(ares, 0.0, 1.0) : clamp(ares, -4.0, 4.0);
         uint adst = (aenv >> 22) & 3u;
-        R[cdst].rgb = cres;
-        R[adst].a = ares;
-        if (i == 1) outc = vec4(R[cdst].rgb, R[adst].a);
+        if (cdst == 0u) R0.rgb = cres; else if (cdst == 1u) R1.rgb = cres; else if (cdst == 2u) R2.rgb = cres; else R3.rgb = cres;
+        if (adst == 0u) R0.a = ares; else if (adst == 1u) R1.a = ares; else if (adst == 2u) R2.a = ares; else R3.a = ares;
+        if (i == 1) outc = vec4(cres, ares);
     }
     outc = clamp(outc, 0.0, 1.0);
 #ifndef OPAQUE_EARLY_Z
@@ -905,8 +967,9 @@ void main() {
             float aa_fade = 1.0 - smoothstep(0.18, 0.45, grad_mag);
             float b_eff = u_bump_str * bump_fade * aa_fade;
             vec2 g = clamp(grad, vec2(-0.14), vec2(0.14));
-            vec3 bn = normalize(vec3(-g.x * 3.0 * b_eff, -g.y * 3.0 * b_eff, 1.0));
-            float blit_l = dot(bn, normalize(vec3(0.35, 0.75, 0.55)));
+            float gx = -g.x * 3.0 * b_eff, gy = -g.y * 3.0 * b_eff;
+            float inv_n = inversesqrt(gx * gx + gy * gy + 1.0);
+            float blit_l = (gx * 0.3522 + gy * 0.7547 + 0.5535) * inv_n;
             outc.rgb *= clamp(mix(1.0, blit_l * 1.08, b_eff * 0.32), 0.90, 1.10);
         }
     }
@@ -1036,6 +1099,8 @@ GLuint make_texture(int w, int h, GLenum internal, GLenum format, GLenum type) {
     gl.GenTextures(1, &t);
     gl.BindTexture(GL_TEXTURE_2D, t);
     gl.TexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, format, type, nullptr);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -1233,6 +1298,7 @@ struct CachedTexture {
     int levels = 1;          // mip levels uploaded from the game data
     bool generated = false;    // mip chain made by glGenerateMipmap
     bool dynamic = false;      // texture content changes over time (e.g. FMV video frames)
+    uint64_t dynamic_until = 0; // frame deadline for frequent re-hash checks
     bool ui_sanitized = false; // alpha==0 RGB extruded/zeroed for clean 2D filtering
     bool ui_upscaled = false;  // Super-xBR 2D UI upscale applied
     SamplerCache sampler;
@@ -1248,18 +1314,72 @@ struct TexMru {
     bool ui_mode = false;
     CachedTexture* ct = nullptr;
 };
-TexMru g_tex_mru[64] = {};
+constexpr size_t kTexMruSize = 2048u;
+TexMru g_tex_mru[kTexMruSize] = {};
+std::deque<std::pair<uint64_t, uint64_t>> g_pending_mipmaps;
 struct EfbCopyTexture {
     GLuint id = 0;
+    GLuint fbo = 0;
     uint64_t last_frame = 0;
     int w = 0, h = 0, scale = 0;
     bool hdr = false;
     SamplerCache sampler;
 };
 std::unordered_map<uint32_t, EfbCopyTexture> g_efb_copies;  // guest address -> texture made from the EFB
+struct EfbCopyFlat {
+    uint32_t addr = 0;
+    EfbCopyTexture* ptr = nullptr;
+};
+std::vector<EfbCopyFlat> g_efb_copies_flat;
+void rebuild_efb_copies_flat() {
+    g_efb_copies_flat.clear();
+    g_efb_copies_flat.reserve(g_efb_copies.size());
+    for (auto& [a, t] : g_efb_copies) g_efb_copies_flat.push_back({a, &t});
+}
 uint64_t g_frame = 0;
 GLuint g_white = 0;
 std::atomic<bool> g_in_gameplay{false};
+
+void log_gfx_config(const char* tag) {
+    std::printf("[Gfx] %s: preset=%d efb=x%d(%dx%d) msaa=%dx hdr=%d fg=%d vsync=%d low_lat=%d drs=%d hud_sep=%d | "
+                "aa=%d up=%d sharp=%d ui_up=%d bump=%d(%d) fog=%d | "
+                "ae=%d bloom=%d ssao=%d ssgi=%d ssr=%d rays=%d dof=%d mblur=%d hd_tex=%d\n",
+                tag, g_cfg.preset, g_scale, kEfbWidth * g_scale, kEfbHeight * g_scale, g_samples,
+                g_efb_hdr ? 1 : 0, g_cfg.frame_gen, g_cfg.vsync, g_cfg.low_latency, g_cfg.drs, g_cfg.hud_separate,
+                g_cfg.aa_mode, g_cfg.upscaler, g_cfg.sharpness, g_cfg.ui_upscale, g_cfg.bump_mapping,
+                g_cfg.bump_strength, g_cfg.fog, g_cfg.auto_exposure, g_cfg.bloom, g_cfg.ssao, g_cfg.ssgi,
+                g_cfg.ssr, g_cfg.god_rays, g_cfg.dof, g_cfg.motion_blur, g_cfg.hd_textures);
+}
+
+void log_session_summary() {
+    if (g_session.summary_logged) return;
+    g_session.summary_logged = true;
+    const double dur = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_session.start_tp).count();
+    const double gp_avg = g_session.gp_secs > 0 ? (g_session.gp_fps_sum / double(g_session.gp_secs)) : 0.0;
+    const double gp_pct = g_session.gp_secs > 0 ? (100.0 * double(g_session.gp_secs_ge59) / double(g_session.gp_secs)) : 0.0;
+    const double gp_min = (g_session.gp_secs > 0 && g_session.gp_min_fps < 1e8) ? g_session.gp_min_fps : 0.0;
+    const log::DvdStats dvd = log::total_dvd_stats();
+    std::printf("[Summary] dur=%.1fs frames=%llu | gameplay: avg=%.1f min=%.1f FPS (%.1f%% >=59fps over %llus) | "
+                "peak: batches=%llu tris=%llu vram=%.1fMB | "
+                "dvd: reads=%u disk_miss=%u total=%.1fMB | "
+                "spikes=%llu (dvd=%llu guest=%llu gpu=%llu gx_cpu=%llu tex=%llu vbo=%llu swap=%llu other=%llu) | gl_err=%llu\n",
+                dur, static_cast<unsigned long long>(g_frame), gp_avg, gp_min, gp_pct,
+                static_cast<unsigned long long>(g_session.gp_secs),
+                static_cast<unsigned long long>(g_session.peak_batches),
+                static_cast<unsigned long long>(g_session.peak_tris),
+                double(g_session.peak_vram_bytes) / (1024.0 * 1024.0),
+                dvd.reads, dvd.disk_misses, double(dvd.bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(g_session.spikes_total),
+                static_cast<unsigned long long>(g_session.spikes_dvd),
+                static_cast<unsigned long long>(g_session.spikes_guest),
+                static_cast<unsigned long long>(g_session.spikes_gpu),
+                static_cast<unsigned long long>(g_session.spikes_gx_cpu),
+                static_cast<unsigned long long>(g_session.spikes_tex),
+                static_cast<unsigned long long>(g_session.spikes_vbo),
+                static_cast<unsigned long long>(g_session.spikes_swap),
+                static_cast<unsigned long long>(g_session.spikes_other),
+                static_cast<unsigned long long>(g_session.gl_errors));
+}
 
 // Mip levels the sampler asks for (TX_SETMODE0 mip filter, TX_SETMODE1 max LOD), limited by the size
 int texture_levels(const TexBinding& tb, int w, int h) {
@@ -1280,6 +1400,7 @@ void create_efb(int scale, int samples);
 // the palette, so it is stable from one run to the next.
 
 std::unordered_map<uint64_t, std::string> g_hd_available;
+bool g_hd_has_world_packs = false;
 std::unordered_set<uint64_t> g_dumped;
 std::atomic<PadType> g_pad_type{PadType::None};
 std::atomic<bool> g_hd_rescan{false};
@@ -1288,7 +1409,7 @@ struct DecodedPng {
     std::vector<uint32_t> px;
 };
 std::mutex g_hd_cache_mtx;
-std::unordered_map<uint64_t, DecodedPng> g_hd_decoded;
+std::unordered_map<uint64_t, std::shared_ptr<const DecodedPng>> g_hd_decoded;
 std::atomic<uint64_t> g_hd_gen{0};
 
 bool load_png(const std::string& path, std::vector<uint32_t>& px, int& w, int& h);
@@ -1338,6 +1459,7 @@ void scan_hd_textures() {
 
     g_hd_available.clear();
     if (g_cfg.hd_textures) scan_hd_dir("textures");
+    g_hd_has_world_packs = !g_hd_available.empty();
     const char* no_icons = std::getenv("SWA_NO_PAD_ICONS");
     std::vector<std::pair<uint64_t, std::string>> pad_jobs;
     if (!no_icons || no_icons[0] != '1') {
@@ -1363,9 +1485,9 @@ void scan_hd_textures() {
         std::thread([jobs = std::move(pad_jobs), gen]() {
             for (const auto& [hh, path] : jobs) {
                 if (g_hd_gen.load(std::memory_order_acquire) != gen) return;
-                DecodedPng d;
-                if (load_png(path, d.px, d.w, d.h)) {
-                    sanitize_transparent_rgb(d.px, d.w, d.h);
+                auto d = std::make_shared<DecodedPng>();
+                if (load_png(path, d->px, d->w, d->h)) {
+                    sanitize_transparent_rgb(d->px, d->w, d->h);
                     std::lock_guard lk(g_hd_cache_mtx);
                     if (g_hd_gen.load(std::memory_order_acquire) != gen) return;
                     g_hd_decoded.emplace(hh, std::move(d));
@@ -1437,6 +1559,7 @@ void dump_texture(uint64_t h, const std::vector<uint32_t>& px, int w, int hgt) {
 // Per-draw GL state cache (pipeline state invalidated after EFB/post/menu; per-program uniforms persist in GL!)
 struct ProgUniformCache {
     bool valid = false;
+    uint64_t state_gen = 0;
     int num_stages = -1;
     std::array<std::array<uint32_t, 4>, 16> stages{};
     std::array<std::array<float, 4>, 4> regs{};
@@ -1468,6 +1591,7 @@ struct GlStateCache {
     int scissor[4] = {};
     int near_clip = -1;
     bool a2c = false;
+    GLuint cur_fbo = 0;
 } g_gl_cache;
 
 void invalidate_gl_cache() {
@@ -1477,12 +1601,16 @@ void invalidate_gl_cache() {
     g_gl_cache.cull = ~0u;
     g_gl_cache.cull_cfg = -1;
     g_gl_cache.a2c = false;
+    g_gl_cache.cur_fbo = 0;
 }
 
 void clear_async_xbr_pool();
+void clear_async_hd_pool();
 
 void drop_texture_cache() {
     clear_async_xbr_pool();
+    clear_async_hd_pool();
+    g_pending_mipmaps.clear();
     for (auto& [key, ct] : g_textures)
         if (ct.id) gl.DeleteTextures(1, &ct.id);
     g_textures.clear();
@@ -1493,25 +1621,33 @@ void drop_texture_cache() {
 
 void evict_textures_if_needed() {
     if (g_tex_vram_bytes <= kMaxTexVramBytes && g_textures.size() <= kMaxTexCount) return;
-    for (auto it = g_textures.begin(); it != g_textures.end();) {
+    int evicted = 0;
+    for (auto it = g_textures.begin(); it != g_textures.end() && evicted < 16;) {
         if (g_frame > it->second.last_frame + 600ULL) {
             if (it->second.id) gl.DeleteTextures(1, &it->second.id);
             g_tex_vram_bytes -= std::min(g_tex_vram_bytes, it->second.vram_bytes);
             for (auto& m : g_tex_mru)
                 if (m.ct == &it->second) m = {};
             it = g_textures.erase(it);
+            ++evicted;
+            ++g_fdiag.evictions;
+            ++g_sdiag.evictions;
         } else {
             ++it;
         }
     }
+    bool efb_erased = false;
     for (auto it = g_efb_copies.begin(); it != g_efb_copies.end();) {
         if (g_frame > it->second.last_frame + 600ULL) {
+            if (it->second.fbo) gl.DeleteFramebuffers(1, &it->second.fbo);
             if (it->second.id) gl.DeleteTextures(1, &it->second.id);
             it = g_efb_copies.erase(it);
+            efb_erased = true;
         } else {
             ++it;
         }
     }
+    if (efb_erased) rebuild_efb_copies_flat();
 }
 
 struct BoundTexture {
@@ -1519,6 +1655,7 @@ struct BoundTexture {
     int levels;      // usable mip levels (1 = base only)
     bool generated;  // levels made by the driver rather than read from the game
     SamplerCache* sampler;
+    bool is_efb_copy = false;
 };
 
 // Extrudes adjacent opaque edge colors into 1px alpha==0 borders (preventing dark GL_LINEAR fringes)
@@ -1815,6 +1952,7 @@ struct AsyncXbrPool {
     std::condition_variable cv;
     std::deque<XbrJob> pending;
     std::deque<XbrReady> ready;
+    std::atomic<bool> has_ready{false};
     std::unordered_set<uint64_t> inflight;
     std::thread worker;
     bool started = false;
@@ -1886,14 +2024,25 @@ struct AsyncXbrPool {
                 {
                     std::lock_guard lk(mtx);
                     ready.push_back(std::move(res));
+                    has_ready.store(true, std::memory_order_release);
                 }
             }
         });
     }
-    void enqueue(XbrJob job) {
+    void enqueue_copy(uint64_t tex_key, uint64_t tex_hash, uint64_t disk_key, int w, int h, int scale_mul,
+                      const std::vector<uint32_t>& src_px) {
         std::lock_guard lk(mtx);
-        if (!inflight.insert(job.tex_key ^ job.tex_hash).second) return;
+        if (pending.size() >= 64) return;
+        if (!inflight.insert(tex_key ^ tex_hash).second) return;
         ensure_started();
+        XbrJob job;
+        job.tex_key = tex_key;
+        job.tex_hash = tex_hash;
+        job.disk_key = disk_key;
+        job.w = w;
+        job.h = h;
+        job.scale_mul = scale_mul;
+        job.src_px = src_px;
         pending.push_back(std::move(job));
         cv.notify_one();
     }
@@ -1901,6 +2050,7 @@ struct AsyncXbrPool {
         std::lock_guard lk(mtx);
         pending.clear();
         ready.clear();
+        has_ready.store(false, std::memory_order_release);
         inflight.clear();
     }
     ~AsyncXbrPool() {
@@ -1915,14 +2065,173 @@ struct AsyncXbrPool {
 
 void clear_async_xbr_pool() { g_xbr_pool.clear_inflight(); }
 
+struct HdJob {
+    uint64_t tex_key = 0;
+    uint64_t tex_hash = 0;
+    uint64_t hd_hash = 0;
+    uint64_t gen = 0;
+    std::string path;
+    bool is_2d_ui = false;
+};
+struct HdReady {
+    uint64_t tex_key = 0;
+    uint64_t tex_hash = 0;
+    std::shared_ptr<const DecodedPng> png;
+    bool is_2d_ui = false;
+};
+struct AsyncHdPool {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<HdJob> pending;
+    std::deque<HdReady> ready;
+    std::atomic<bool> has_ready{false};
+    std::unordered_set<uint64_t> inflight;
+    std::thread worker;
+    bool started = false;
+    bool stop = false;
+
+    void ensure_started() {
+        if (started) return;
+        started = true;
+        worker = std::thread([this]() {
+            for (;;) {
+                HdJob job;
+                {
+                    std::unique_lock lk(mtx);
+                    cv.wait(lk, [&]() { return stop || !pending.empty(); });
+                    if (stop && pending.empty()) return;
+                    job = std::move(pending.front());
+                    pending.pop_front();
+                }
+                if (g_hd_gen.load(std::memory_order_acquire) != job.gen) continue;
+                auto d = std::make_shared<DecodedPng>();
+                if (!load_png(job.path, d->px, d->w, d->h)) continue;
+                if (job.is_2d_ui) sanitize_transparent_rgb(d->px, d->w, d->h);
+                {
+                    std::lock_guard lk(g_hd_cache_mtx);
+                    if (g_hd_gen.load(std::memory_order_acquire) != job.gen) continue;
+                    g_hd_decoded.emplace(job.hd_hash, d);
+                }
+                {
+                    std::lock_guard lk(mtx);
+                    ready.push_back({job.tex_key, job.tex_hash, std::move(d), job.is_2d_ui});
+                    has_ready.store(true, std::memory_order_release);
+                }
+            }
+        });
+    }
+    void enqueue(uint64_t tex_key, uint64_t tex_hash, uint64_t hh, const std::string& path, bool is_2d_ui, uint64_t gen) {
+        std::lock_guard lk(mtx);
+        if (pending.size() >= 128) return;
+        if (!inflight.insert(tex_key ^ tex_hash).second) return;
+        ensure_started();
+        pending.push_back({tex_key, tex_hash, hh, gen, path, is_2d_ui});
+        cv.notify_one();
+    }
+    void clear_inflight() {
+        std::lock_guard lk(mtx);
+        pending.clear();
+        ready.clear();
+        has_ready.store(false, std::memory_order_release);
+        inflight.clear();
+    }
+    ~AsyncHdPool() {
+        {
+            std::lock_guard lk(mtx);
+            stop = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+} g_hd_pool;
+
+void clear_async_hd_pool() { g_hd_pool.clear_inflight(); }
+
+void drain_async_hd_uploads() {
+    if (!g_hd_pool.has_ready.load(std::memory_order_acquire)) return;
+    for (int n = 0; n < 6; ++n) {
+        HdReady r;
+        {
+            std::lock_guard lk(g_hd_pool.mtx);
+            if (g_hd_pool.ready.empty()) {
+                g_hd_pool.has_ready.store(false, std::memory_order_release);
+                break;
+            }
+            r = std::move(g_hd_pool.ready.front());
+            g_hd_pool.ready.pop_front();
+            if (g_hd_pool.ready.empty()) g_hd_pool.has_ready.store(false, std::memory_order_release);
+        }
+        if (!r.png) continue;
+        auto it = g_textures.find(r.tex_key);
+        if (it == g_textures.end() || !it->second.id || it->second.hash != r.tex_hash) continue;
+        CachedTexture& ct = it->second;
+        gl.ActiveTexture(GL_TEXTURE0);
+        g_gl_cache.active_unit = 0;
+        gl.BindTexture(GL_TEXTURE_2D, ct.id);
+        g_gl_cache.bound_tex[0] = ct.id;
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.png->w, r.png->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, r.png->px.data());
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        const size_t new_vram = size_t(r.png->w) * size_t(r.png->h) * 4u;
+        g_tex_vram_bytes += new_vram - std::min(g_tex_vram_bytes, ct.vram_bytes);
+        ct.vram_bytes = new_vram;
+        ct.w = r.png->w;
+        ct.h = r.png->h;
+        ct.levels = 1;
+        ct.generated = false;
+        ct.ui_sanitized = true;
+        ct.ui_upscaled = true;
+        ct.sampler.valid = false;
+        ++g_fdiag.hd_up;
+        ++g_sdiag.hd_up;
+        if (!r.is_2d_ui && g_cfg.mipmaps != 0 && r.png->w > 1 && r.png->h > 1) {
+            g_pending_mipmaps.emplace_back(r.tex_key, r.tex_hash);
+        }
+    }
+}
+
+void drain_pending_mipmaps() {
+    if (g_pending_mipmaps.empty()) return;
+    int done = 0;
+    while (!g_pending_mipmaps.empty() && done < 4) {
+        const auto [tex_key, tex_hash] = g_pending_mipmaps.front();
+        g_pending_mipmaps.pop_front();
+        auto it = g_textures.find(tex_key);
+        if (it == g_textures.end() || !it->second.id || it->second.hash != tex_hash || it->second.generated) continue;
+        CachedTexture& ct = it->second;
+        gl.ActiveTexture(GL_TEXTURE0);
+        g_gl_cache.active_unit = 0;
+        gl.BindTexture(GL_TEXTURE_2D, ct.id);
+        g_gl_cache.bound_tex[0] = ct.id;
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+        gl.GenerateMipmap(GL_TEXTURE_2D);
+        ct.generated = true;
+        ct.sampler.valid = false;
+        const size_t extra = ct.vram_bytes / 3u;
+        g_tex_vram_bytes += extra;
+        ct.vram_bytes += extra;
+        ++done;
+        ++g_fdiag.mip_up;
+        ++g_sdiag.mip_up;
+    }
+}
+
 void drain_async_xbr_uploads() {
+    if (!g_xbr_pool.has_ready.load(std::memory_order_acquire)) return;
     for (int n = 0; n < 4; ++n) {
         XbrReady r;
         {
             std::lock_guard lk(g_xbr_pool.mtx);
-            if (g_xbr_pool.ready.empty()) break;
+            if (g_xbr_pool.ready.empty()) {
+                g_xbr_pool.has_ready.store(false, std::memory_order_release);
+                break;
+            }
             r = std::move(g_xbr_pool.ready.front());
             g_xbr_pool.ready.pop_front();
+            if (g_xbr_pool.ready.empty()) g_xbr_pool.has_ready.store(false, std::memory_order_release);
         }
         auto it = g_textures.find(r.tex_key);
         if (it == g_textures.end() || !it->second.id || it->second.hash != r.tex_hash) continue;
@@ -1945,6 +2254,8 @@ void drain_async_xbr_uploads() {
         ct.levels = 1;
         ct.ui_upscaled = true;
         ct.sampler.valid = false;
+        ++g_fdiag.xbr_up;
+        ++g_sdiag.xbr_up;
     }
 }
 
@@ -1952,10 +2263,12 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     const uint32_t addr = 0x80000000u | ((tb.image3 & 0x00FFFFFFu) << 5);
     const int w = int(tb.image0 & 0x3FF) + 1, h = int((tb.image0 >> 10) & 0x3FF) + 1;
     const uint32_t fmt = (tb.image0 >> 20) & 0xF;
-    if (!g_efb_copies.empty()) {
-        if (auto it = g_efb_copies.find(addr); it != g_efb_copies.end()) {
-            it->second.last_frame = g_frame;
-            return {it->second.id, 1, false, &it->second.sampler};
+    if (!g_efb_copies_flat.empty()) {
+        for (const EfbCopyFlat& e : g_efb_copies_flat) {
+            if (e.addr == addr) {
+                e.ptr->last_frame = g_frame;
+                return {e.ptr->id, 1, false, &e.ptr->sampler, true};
+            }
         }
     }
 
@@ -1963,13 +2276,14 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     const uint32_t tlut_off = (tb.tlut & 0x3FF) << 9;
     const uint64_t fast_key = (uint64_t(addr) << 32) ^ (uint64_t(tb.image0) << 4) ^ (fmt >= 8 && fmt <= 10 ? tb.tlut : 0);
     const uint32_t mode0_mip = tb.mode0 & 0xE0u;
-    TexMru& mru = g_tex_mru[(fast_key ^ (fast_key >> 32)) & 63u];
+    TexMru& mru = g_tex_mru[((fast_key ^ (fast_key >> 29)) * 0x9E3779B97F4A7C15ULL) >> 53];
     if (mru.ct && mru.key == fast_key && mru.mode0_mip == mode0_mip && mru.cfg_mip == g_cfg.mipmaps &&
         (!is_2d_ui || mru.ui_mode || mru.ct->dynamic) && mru.ct->id) {
-        const uint64_t mru_interval = (in_gp && !mru.ct->dynamic) ? 16u : 1u;
+        const bool mru_dyn = mru.ct->dynamic && (g_frame < mru.ct->dynamic_until);
+        const uint64_t mru_interval = mru_dyn ? 1u : (in_gp ? 64u : 8u);
         if ((g_frame - mru.ct->frame_checked) < mru_interval) {
             mru.ct->last_frame = g_frame;
-            return {mru.ct->id, mru.ct->levels, mru.ct->generated, &mru.ct->sampler};
+            return {mru.ct->id, mru.ct->levels, mru.ct->generated, &mru.ct->sampler, false};
         }
     }
 
@@ -1991,16 +2305,17 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     const bool need_ui_sanitize = is_2d_ui && !ct.dynamic;
     const bool want_ui_upscale = need_ui_sanitize && (g_cfg.ui_upscale != 0) && (w >= 8 && h >= 8) &&
                                  (w <= 1024 && h <= 512);
-    const uint64_t check_interval = (in_gp && !ct.dynamic) ? 16u : 1u;
+    const bool is_dyn_now = ct.dynamic && (g_frame < ct.dynamic_until);
+    const uint64_t check_interval = is_dyn_now ? 1u : (in_gp ? 64u : 8u);
     if (ct.id && (g_frame - ct.frame_checked) < check_interval &&
         (!need_ui_sanitize || (ct.ui_sanitized && (!want_ui_upscale || ct.ui_upscaled)))) {
-        return {ct.id, ct.levels, ct.generated, &ct.sampler};
+        return {ct.id, ct.levels, ct.generated, &ct.sampler, false};
     }
     uint64_t h64 = hash_bytes_quick(src, bytes);
     const uint64_t tlut_hash =
         fmt >= 8 && fmt <= 10 ? hash_bytes(g_tmem + (tlut_off & (sizeof(g_tmem) - 1)), fmt == 8 ? 32 : 512) * 31 : 0;
     h64 ^= tlut_hash;
-    ct.frame_checked = g_frame;
+    ct.frame_checked = (!ct.id && g_frame >= 32u) ? (g_frame - (key & 31u)) : g_frame;
     const bool same_hash = (ct.id && ct.hash == h64);
     if (same_hash && (!need_ui_sanitize || (ct.ui_sanitized && (!want_ui_upscale || ct.ui_upscaled)))) {
         return {ct.id, ct.levels, ct.generated, &ct.sampler};
@@ -2008,13 +2323,20 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     const bool is_dynamic_update = (ct.id != 0 && !same_hash);
     ct.hash = h64;
     ct.sampler.valid = false;
-    if (is_dynamic_update) ct.dynamic = true;
+    if (is_dynamic_update) {
+        ct.dynamic = true;
+        ct.dynamic_until = g_frame + 60u;
+    }
     const bool do_ui_upscale = !is_dynamic_update && !ct.dynamic && want_ui_upscale;
     const int scale_mul = do_ui_upscale ? ((g_cfg.ui_upscale >= 2 && (w * h) <= 256 * 256) ? 4 : 2) : 1;
     const int target_w = w * scale_mul;
     const int target_h = h * scale_mul;
     const bool reuse_storage = (ct.id != 0 && ct.w == target_w && ct.h == target_h && ct.levels == levels && !ct.generated);
-    if (!ct.id) gl.GenTextures(1, &ct.id);
+    if (!ct.id) {
+        gl.GenTextures(1, &ct.id);
+        ++g_fdiag.new_tex;
+        ++g_sdiag.new_tex;
+    }
     if (g_gl_cache.active_unit != unit) {
         gl.ActiveTexture(GL_TEXTURE0 + unit);
         g_gl_cache.active_unit = unit;
@@ -2022,41 +2344,46 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     gl.BindTexture(GL_TEXTURE_2D, ct.id);
     g_gl_cache.bound_tex[unit] = ct.id;
     uint64_t dump_hh = 0;
-    if (!g_hd_available.empty() || g_cfg.dump_textures) {
+    if (!is_dynamic_update && (((g_hd_has_world_packs || is_2d_ui) && !g_hd_available.empty()) || g_cfg.dump_textures)) {
         const uint64_t hh = hd_hash(src, texture_bytes(fmt, w, h), tb.image0, tlut_hash);
-        std::vector<uint32_t> hd;
-        int hw = 0, hgt = 0;
         if (!g_hd_available.empty()) {
-            bool hit = false;
+            const uint32_t* hd_data = nullptr;
+            int hw = 0, hgt = 0;
+            std::shared_ptr<const DecodedPng> cached_hd;
             if (auto it = g_hd_available.find(hh); it != g_hd_available.end()) {
                 {
                     std::lock_guard lk(g_hd_cache_mtx);
-                    if (auto dit = g_hd_decoded.find(hh); dit != g_hd_decoded.end()) {
-                        hd = dit->second.px;
-                        hw = dit->second.w;
-                        hgt = dit->second.h;
-                        hit = true;
-                    }
+                    if (auto dit = g_hd_decoded.find(hh); dit != g_hd_decoded.end()) cached_hd = dit->second;
                 }
-                if (!hit && load_png(it->second, hd, hw, hgt)) {
-                    if (is_2d_ui) sanitize_transparent_rgb(hd, hw, hgt);
-                    hit = true;
+                if (cached_hd) {
+                    hd_data = cached_hd->px.data();
+                    hw = cached_hd->w;
+                    hgt = cached_hd->h;
+                } else {
+                    // Decode HD PNG asynchronously so the render thread never stalls (0 ms p99 spike)
+                    g_hd_pool.enqueue(key, h64, hh, it->second, is_2d_ui, g_hd_gen.load(std::memory_order_acquire));
                 }
             }
-            if (hit) {
-                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hgt, 0, GL_RGBA, GL_UNSIGNED_BYTE, hd.data());
+            if (hd_data) {
+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hgt, 0, GL_RGBA, GL_UNSIGNED_BYTE, hd_data);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
                 ct.w = hw;
                 ct.h = hgt;
                 ct.levels = 1;
                 ct.ui_sanitized = true;
                 ct.ui_upscaled = true;
-                ct.generated = !is_2d_ui && (g_cfg.mipmaps != 0);  // replacements get a full generated mip chain
-                if (ct.generated) gl.GenerateMipmap(GL_TEXTURE_2D);
-                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, ct.generated ? 1000 : 0);
-                const size_t new_vram = size_t(hw) * hgt * (ct.generated ? 5u : 4u);
+                ct.generated = false;
+                gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                if (!is_2d_ui && g_cfg.mipmaps != 0 && hw > 1 && hgt > 1) {
+                    g_pending_mipmaps.emplace_back(key, h64);
+                }
+                const size_t new_vram = size_t(hw) * size_t(hgt) * 4u;
                 g_tex_vram_bytes += new_vram - std::min(g_tex_vram_bytes, ct.vram_bytes);
                 ct.vram_bytes = new_vram;
-                return {ct.id, ct.levels, ct.generated, &ct.sampler};
+                return {ct.id, ct.levels, ct.generated, &ct.sampler, false};
             }
         }
         if (g_cfg.dump_textures) dump_hh = hh;
@@ -2082,16 +2409,15 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
         levels = 1;
         ct.ui_sanitized = true;
         ct.ui_upscaled = true;  // prevent re-decoding every frame while background worker finishes
-        XbrJob job;
-        job.tex_key = key;
-        job.tex_hash = h64;
-        job.disk_key = h64 ^ (uint64_t(w) << 32) ^ (uint64_t(h) << 16) ^ uint64_t(fmt);
-        job.w = w;
-        job.h = h;
-        job.scale_mul = scale_mul;
-        job.src_px = decode_buf;
-        g_xbr_pool.enqueue(std::move(job));
+        const uint64_t disk_key = h64 ^ (uint64_t(w) << 32) ^ (uint64_t(h) << 16) ^ uint64_t(fmt);
+        g_xbr_pool.enqueue_copy(key, h64, disk_key, w, h, scale_mul, decode_buf);
     } else if (use_s3tc) {
+        static constexpr std::array<uint8_t, 256> kCmprFlip = []() constexpr {
+            std::array<uint8_t, 256> t{};
+            for (int b = 0; b < 256; ++b)
+                t[size_t(b)] = uint8_t(((b & 0x03) << 6) | ((b & 0x0C) << 2) | ((b & 0x30) >> 2) | ((b & 0xC0) >> 6));
+            return t;
+        }();
         static std::vector<uint8_t> dxt_buf;
         const uint8_t* level_src = src;
         for (int l = 0; l < levels; ++l) {
@@ -2111,10 +2437,10 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
                         db[1] = sb[0];
                         db[2] = sb[3];
                         db[3] = sb[2];
-                        for (int r = 0; r < 4; ++r) {
-                            const uint8_t b = sb[4 + r];
-                            db[4 + r] = uint8_t(((b & 0x03u) << 6) | ((b & 0x0Cu) << 2) | ((b & 0x30u) >> 2) | ((b & 0xC0u) >> 6));
-                        }
+                        db[4] = kCmprFlip[sb[4]];
+                        db[5] = kCmprFlip[sb[5]];
+                        db[6] = kCmprFlip[sb[6]];
+                        db[7] = kCmprFlip[sb[7]];
                     }
                 }
             }
@@ -2232,20 +2558,17 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
         ct.ui_sanitized = is_2d_ui;
         ct.ui_upscaled = false;
     }
-    if (fmt == 0u || fmt == 1u || use_s3tc) {
+    if (!do_ui_upscale && (fmt == 0u || fmt == 1u || use_s3tc)) {
         ct.ui_sanitized = is_2d_ui;
         ct.ui_upscaled = false;
     }
     ct.w = final_w;
     ct.h = final_h;
     ct.levels = levels;
-    ct.generated = !is_2d_ui && !use_s3tc && (levels == 1 && g_cfg.mipmaps == 2 && final_w > 1 && final_h > 1);
-    if (ct.generated) {
-        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
-        gl.GenerateMipmap(GL_TEXTURE_2D);
-        uploaded_vram = (uploaded_vram * 4u) / 3u;
-    } else {
-        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    ct.generated = false;
+    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    if (!is_2d_ui && !use_s3tc && levels == 1 && g_cfg.mipmaps == 2 && final_w > 1 && final_h > 1) {
+        g_pending_mipmaps.emplace_back(key, h64);
     }
     g_tex_vram_bytes += uploaded_vram - std::min(g_tex_vram_bytes, ct.vram_bytes);
     ct.vram_bytes = uploaded_vram;
@@ -2294,7 +2617,10 @@ void apply_sampler(const TexBinding& tb, const BoundTexture& bt, bool clamp_s, b
     gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, max_lod);
     gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, bias);
     static const float kAniso[5] = {1.0f, 2.0f, 4.0f, 8.0f, 16.0f};
-    const float aniso = (min_linear || mag_linear) ? std::min(kAniso[std::clamp(g_cfg.anisotropy, 0, 4)], g_max_aniso) : 1.0f;
+    const float aniso =
+        ((bt.levels > 1 || bt.generated) && (min_linear || mag_linear))
+            ? std::min(kAniso[std::clamp(g_cfg.anisotropy, 0, 4)], g_max_aniso)
+            : 1.0f;
     gl.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, aniso);
 }
 
@@ -2313,13 +2639,13 @@ GLenum blend_factor(uint32_t f, bool is_src) {
 
 const GLenum kCompare[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
 
-void set_efb_scissor(int x0, int y0, int x1, int y1) {
+void set_efb_scissor(int x0, int y0, int x1, int y1, int scale = g_scale) {
     x0 = std::clamp(x0, 0, kEfbWidth);
     x1 = std::clamp(x1, 0, kEfbWidth);
     y0 = std::clamp(y0, 0, kEfbHeight);
     y1 = std::clamp(y1, 0, kEfbHeight);
-    gl.Scissor(x0 * g_scale, (kEfbHeight - y1) * g_scale, std::max(0, x1 - x0) * g_scale,
-               std::max(0, y1 - y0) * g_scale);
+    gl.Scissor(x0 * scale, (kEfbHeight - y1) * scale, std::max(0, x1 - x0) * scale,
+               std::max(0, y1 - y0) * scale);
 }
 
 // SWA_DUMP_FRAMES=a,b,...: writes those presented frames (EFB copy source) to frame_<n>.ppm
@@ -2359,11 +2685,15 @@ void dump_frame(int sx, int sy, int sw, int sh) {
 
 
 int active_refresh_hz() {
-    if (!g_window || !sdl.GetCurrentDisplayMode) return 60;
+    static int s_cached_hz = 60;
+    static uint64_t s_cached_frame = ~0ULL;
+    if (s_cached_frame != ~0ULL && (g_frame - s_cached_frame) < 120u) return s_cached_hz;
+    s_cached_frame = g_frame;
+    if (!g_window || !sdl.GetCurrentDisplayMode) return s_cached_hz;
     const int idx = sdl.GetWindowDisplayIndex ? std::max(0, sdl.GetWindowDisplayIndex(g_window)) : 0;
     Sdl::SdlDisplayMode mode{};
-    if (sdl.GetCurrentDisplayMode(idx, &mode) == 0 && mode.refresh_rate > 0) return mode.refresh_rate;
-    return 60;
+    if (sdl.GetCurrentDisplayMode(idx, &mode) == 0 && mode.refresh_rate > 0) s_cached_hz = mode.refresh_rate;
+    return s_cached_hz;
 }
 
 void sync_swap_interval(bool fg_active) {
@@ -2468,14 +2798,38 @@ void finish_gpu_query() {
 
 int msaa_samples(int setting) { return std::clamp(1 << std::clamp(setting, 0, 3), 1, std::max(1, g_max_samples)); }
 
-// Makes the EFB readable: with MSAA, resolves (x, y, w, h) into the single-sample textures. Returns the FBO to read.
+// Makes the EFB readable: with MSAA, resolves only the requested (x, y, w, h) rect when dirty or outside resolved rect.
 GLuint efb_read_fbo(int x, int y, int w, int h, bool depth) {
     if (g_samples <= 1 || !g_efb_msaa_attached) return g_efb_fbo;
-    gl.Disable(GL_SCISSOR_TEST);
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
-    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_resolve_fbo);
-    gl.BlitFramebuffer(x, y, x + w, y + h, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT | (depth ? GL_DEPTH_BUFFER_BIT : 0),
-                       GL_NEAREST);
+    const int x1 = x + w, y1 = y + h;
+    const bool covered = !g_efb_resolve_dirty && x >= g_efb_res_x0 && y >= g_efb_res_y0 && x1 <= g_efb_res_x1 && y1 <= g_efb_res_y1;
+    const bool need_col = !covered;
+    const bool need_dep = depth && (!covered || !g_efb_depth_resolved);
+    if (need_col || need_dep) {
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g_efb_fbo);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_resolve_fbo);
+        gl.BlitFramebuffer(x, y, x1, y1, x, y, x1, y1,
+                           (need_col ? GL_COLOR_BUFFER_BIT : 0u) | (need_dep ? GL_DEPTH_BUFFER_BIT : 0u), GL_NEAREST);
+        ++g_fdiag.msaa_resolves;
+        ++g_sdiag.msaa_resolves;
+        if (g_efb_resolve_dirty) {
+            g_efb_res_x0 = x;
+            g_efb_res_y0 = y;
+            g_efb_res_x1 = x1;
+            g_efb_res_y1 = y1;
+            g_efb_resolve_dirty = false;
+            g_efb_depth_resolved = need_dep;
+        } else {
+            if (need_col) {
+                g_efb_res_x0 = std::min(g_efb_res_x0, x);
+                g_efb_res_y0 = std::min(g_efb_res_y0, y);
+                g_efb_res_x1 = std::max(g_efb_res_x1, x1);
+                g_efb_res_y1 = std::max(g_efb_res_y1, y1);
+            }
+            if (need_dep) g_efb_depth_resolved = true;
+        }
+    }
     return g_resolve_fbo;
 }
 
@@ -2506,11 +2860,13 @@ void create_efb(int scale, int samples) {
     invalidate_gl_cache();
     scale = std::clamp(scale, 1, 8);
     const int w = kEfbWidth * scale, h = kEfbHeight * scale;
+    const int hud_scale = std::min(scale, 3);
+    const int hw = kEfbWidth * hud_scale, hh = kEfbHeight * hud_scale;
     const bool need_depth_tex = (samples <= 1) || post::needs_depth(g_cfg);
     const bool hdr = (g_cfg.hdr_pipeline != 0);
     const GLuint color = make_texture(w, h, hdr ? GL_RGBA16F : GL_RGBA8, GL_RGBA, hdr ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE);
-    const GLuint hud_color = make_texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
-    const GLuint hud_depth = make_texture(w, h, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT);
+    const GLuint hud_color = make_texture(hw, hh, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    const GLuint hud_depth = make_texture(hw, hh, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     const GLuint depth = need_depth_tex ? make_texture(w, h, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT) : 0;
@@ -2549,8 +2905,11 @@ void create_efb(int scale, int samples) {
     g_efb_depth = depth;
     g_efb_hdr = hdr;
     g_scale = scale;
+    g_hud_scale = hud_scale;
     g_samples = samples;
     g_efb_msaa_attached = (samples > 1);
+    g_efb_resolve_dirty = true;
+    g_efb_depth_resolved = false;
     if (!g_hud_fbo) gl.GenFramebuffers(1, &g_hud_fbo);
     gl.BindFramebuffer(GL_FRAMEBUFFER, g_hud_fbo);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hud_color, 0);
@@ -2715,9 +3074,8 @@ bool init() {
                   << " | persistent VBO: " << (use_persist ? "on" : "off")
                   << " | S3TC: " << (g_has_s3tc ? "on" : "off") << "\n";
     }
-    constexpr size_t kVboBytes = 65536 * sizeof(Vertex);
-    constexpr size_t kEboIdxCap = 196608;
-    constexpr size_t kEboBytes = kEboIdxCap * sizeof(uint32_t);
+    constexpr size_t kVboBytes = kVboCapacityVerts * sizeof(Vertex);
+    constexpr size_t kEboBytes = kEboCapacityIdx * sizeof(uint32_t);
     for (int v = 0; v < kNumVbos; ++v) {
         gl.BindVertexArray(g_vaos[v]);
         gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[v]);
@@ -2769,6 +3127,7 @@ bool init() {
     gl.ActiveTexture(GL_TEXTURE0);
     g_ready = true;
     std::cout << "[GX] OpenGL renderer ready (EFB x" << g_scale << ")\n";
+    log_gfx_config("cfg");
     if (const char* e = std::getenv("SWA_GX_SELFTEST"); e && e[0] == '1') {
         DrawState st;
         st.stages[0] = {0x08FFFCu, 0x08FFF8u, 0, 0};  // color = ONE (konst path off), alpha = zero+...
@@ -2985,9 +3344,7 @@ void draw_triangles(WiiMemory& mem, const DrawState& st, const std::vector<Verte
     for (uint32_t i = 0; i < uint32_t(verts.size()); ++i) idx->push_back(base + i);
 }
 
-// Streaming 4-VBO/EBO rotating ring: avoids GPU stalls and buffer reallocations across draw calls
-constexpr size_t kVboCapacityVerts = 65536;
-constexpr size_t kEboCapacityIdx = 196608;
+// Streaming 4-VBO/EBO rotating ring cursors (capacities defined above with kNumVbos)
 size_t g_vbo_cursor = 0;
 size_t g_ebo_cursor = 0;
 
@@ -3015,6 +3372,8 @@ bool is_fast1_state(const DrawState& st, int nind) {
 bool is_fast2_state(const DrawState& st, int nind) {
     if (st.num_stages != 2 || nind != 0) return false;
     for (int i = 0; i < 2; ++i) {
+        const uint32_t cenv = st.stages[size_t(i)][0], aenv = st.stages[size_t(i)][1];
+        if (((cenv >> 16) & 3u) == 3u || ((aenv >> 16) & 3u) == 3u) return false;
         const uint32_t ord = st.stages[size_t(i)][2];
         if (((ord >> 6) & 1u) != 0u) {
             if ((ord & 7u) >= 2u || ((ord >> 3) & 7u) >= 2u) return false;
@@ -3024,14 +3383,23 @@ bool is_fast2_state(const DrawState& st, int nind) {
 }
 
 void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>& verts, const std::vector<uint32_t>& idx) {
+    static const bool s_exact_cpu_timer = (std::getenv("SWA_PERF_LOG") != nullptr);
     struct CpuTimerGuard {
-        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        bool active;
+        std::chrono::steady_clock::time_point t0;
+        explicit CpuTimerGuard(bool on) : active(on), t0(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
         ~CpuTimerGuard() {
-            g_frame_cpu_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::steady_clock::now() - t0)
-                                           .count());
+            if (active) {
+                g_frame_cpu_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - t0)
+                                               .count());
+            }
         }
-    } cpu_timer;
+    } cpu_timer(s_exact_cpu_timer);
+    if (!g_frame_has_draw_tp) {
+        g_frame_first_draw_tp = std::chrono::steady_clock::now();
+        g_frame_has_draw_tp = true;
+    }
     make_current();
     ensure_gpu_query_started();
     if (!st.is_hud_2d) g_has_3d_draws = true;
@@ -3068,6 +3436,7 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
     const Uniforms& cur_u = g_u[want];
     if (fresh) {
         gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+        g_gl_cache.cur_fbo = g_efb_fbo;
         gl.Viewport(0, 0, kEfbWidth * g_scale, kEfbHeight * g_scale);
         gl.BindVertexArray(g_vaos[g_vbo_idx]);
         gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[g_vbo_idx]);
@@ -3080,38 +3449,41 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         g_gl_cache.cur_prog = int(want);
     }
 
-    if (!is_fast1 && !is_fast2 && (ufresh || pu.num_stages != st.num_stages)) {
-        gl.Uniform1i(cur_u.num_stages, st.num_stages);
-        pu.num_stages = st.num_stages;
-    }
-    bool stages_changed = ufresh;
-    if (!stages_changed) {
-        for (int i = 0; i < st.num_stages; ++i) {
-            if (pu.stages[size_t(i)] != st.stages[size_t(i)]) {
-                stages_changed = true;
-                break;
+    const bool same_bp = (!ufresh && st.state_gen != 0 && pu.state_gen == st.state_gen && pu.fog_enabled == g_cfg.fog);
+    if (!same_bp) {
+        if (!is_fast1 && !is_fast2 && (ufresh || pu.num_stages != st.num_stages)) {
+            gl.Uniform1i(cur_u.num_stages, st.num_stages);
+            pu.num_stages = st.num_stages;
+        }
+        bool stages_changed = ufresh;
+        if (!stages_changed) {
+            for (int i = 0; i < st.num_stages; ++i) {
+                if (pu.stages[size_t(i)] != st.stages[size_t(i)]) {
+                    stages_changed = true;
+                    break;
+                }
             }
         }
-    }
-    if (stages_changed) {
-        gl.Uniform4uiv(cur_u.stage, is_fast1 ? 1 : st.num_stages, &st.stages[0][0]);
-        for (int i = 0; i < st.num_stages; ++i) pu.stages[size_t(i)] = st.stages[size_t(i)];
-    }
-    if (ufresh || pu.regs != st.regs) {
-        gl.Uniform4fv(cur_u.regs, 4, &st.regs[0][0]);
-        pu.regs = st.regs;
-    }
-    if (ufresh || pu.konst != st.konst) {
-        gl.Uniform4fv(cur_u.konst, 4, &st.konst[0][0]);
-        pu.konst = st.konst;
-    }
-    if (!is_fast1 && (ufresh || pu.swap != st.swap)) {
-        gl.Uniform4uiv(cur_u.swap, 4, &st.swap[0][0]);
-        pu.swap = st.swap;
-    }
-    if (!opaque && (ufresh || pu.alpha_cmp != st.alpha_compare)) {
-        gl.Uniform1ui(cur_u.alpha_cmp, st.alpha_compare);
-        pu.alpha_cmp = st.alpha_compare;
+        if (stages_changed) {
+            gl.Uniform4uiv(cur_u.stage, is_fast1 ? 1 : st.num_stages, &st.stages[0][0]);
+            for (int i = 0; i < st.num_stages; ++i) pu.stages[size_t(i)] = st.stages[size_t(i)];
+        }
+        if (ufresh || pu.regs != st.regs) {
+            gl.Uniform4fv(cur_u.regs, 4, &st.regs[0][0]);
+            pu.regs = st.regs;
+        }
+        if (ufresh || pu.konst != st.konst) {
+            gl.Uniform4fv(cur_u.konst, 4, &st.konst[0][0]);
+            pu.konst = st.konst;
+        }
+        if (!is_fast1 && (ufresh || pu.swap != st.swap)) {
+            gl.Uniform4uiv(cur_u.swap, 4, &st.swap[0][0]);
+            pu.swap = st.swap;
+        }
+        if (!opaque && (ufresh || pu.alpha_cmp != st.alpha_compare)) {
+            gl.Uniform1ui(cur_u.alpha_cmp, st.alpha_compare);
+            pu.alpha_cmp = st.alpha_compare;
+        }
     }
     const int tex_limit = is_fast1 ? 1 : is_fast2 ? 2 : 8;
     uint8_t tex_tc_mask[8] = {};
@@ -3126,36 +3498,46 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
             tex_tc_mask[tm] |= uint8_t(1u << tc);
         }
     }
+    bool tex0_is_efb_copy = false;
     for (int i = 0; i < tex_limit; ++i) {
         if (!st.tex[i].used) continue;
         bool clamp_s = false, clamp_t = false;
-        if (is_2d_ui && tex_tc_mask[i] != 0u && !verts.empty()) {
-            float min_u = 1e9f, max_u = -1e9f, min_v = 1e9f, max_v = -1e9f;
-            bool have_uv = false;
-            for (int tc = 0; tc < 8; ++tc) {
-                if (!(tex_tc_mask[i] & (1u << tc))) continue;
+        const bool need_s = (st.tex[i].mode0 & 3u) != 0u;
+        const bool need_t = ((st.tex[i].mode0 >> 2) & 3u) != 0u;
+        if (is_2d_ui && (need_s || need_t) && tex_tc_mask[i] != 0u && !verts.empty()) {
+            bool can_s = need_s, can_t = need_t, have_uv = false;
+            uint8_t mask = tex_tc_mask[i];
+            while (mask && (can_s || can_t)) {
+                const int tc = __builtin_ctz(mask);
+                mask &= uint8_t(mask - 1u);
                 for (const Vertex& v : verts) {
                     const float z = v.tc[tc][2];
                     const float u = (z != 0.0f) ? (v.tc[tc][0] / z) : v.tc[tc][0];
                     const float wv = (z != 0.0f) ? (v.tc[tc][1] / z) : v.tc[tc][1];
                     if (std::isfinite(u) && std::isfinite(wv)) {
-                        if (u < min_u) min_u = u;
-                        if (u > max_u) max_u = u;
-                        if (wv < min_v) min_v = wv;
-                        if (wv > max_v) max_v = wv;
                         have_uv = true;
+                        if (can_s && (u < -1e-2f || u > 1.0f + 1e-2f)) can_s = false;
+                        if (can_t && (wv < -1e-2f || wv > 1.0f + 1e-2f)) can_t = false;
+                        if (!can_s && !can_t) break;
                     }
                 }
             }
             if (have_uv) {
-                clamp_s = (min_u >= -1e-2f && max_u <= 1.0f + 1e-2f);
-                clamp_t = (min_v >= -1e-2f && max_v <= 1.0f + 1e-2f);
+                clamp_s = can_s;
+                clamp_t = can_t;
             }
         }
         const BoundTexture bt = bind_texture(mem, st.tex[i], i, is_2d_ui);
+        if (bt.is_efb_copy) {
+            clamp_s = true;
+            clamp_t = true;
+        }
+        if (i == 0) tex0_is_efb_copy = bt.is_efb_copy;
+        const bool force_linear = (g_cfg.efb_scale > 1) || (g_cfg.ui_upscale != 0);
         const bool need_bind = fresh || g_gl_cache.bound_tex[i] != bt.id;
         const bool need_sampler = !bt.sampler || !bt.sampler->valid || bt.sampler->mode0 != st.tex[i].mode0 ||
                                   bt.sampler->mode1 != st.tex[i].mode1 || bt.sampler->aniso != g_cfg.anisotropy ||
+                                  bt.sampler->force_linear != force_linear ||
                                   bt.sampler->clamp_s != clamp_s || bt.sampler->clamp_t != clamp_t;
         if (need_bind || need_sampler) {
             if (g_gl_cache.active_unit != i) {
@@ -3262,8 +3644,7 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
     const bool is_std_alpha = (st.blend & 1u) && !is_sub && (b_src == 4u && b_dst == 5u) && color_upd;
     const bool is_opaque_tex = !(st.blend & 1u) && color_upd && st.tex[0].used;
     const bool is_depth_mask = !color_upd && depth_upd;
-    const bool uses_efb_copy = (!g_efb_copies.empty() && st.tex[0].used &&
-                                g_efb_copies.find(0x80000000u | ((st.tex[0].image3 & 0x00FFFFFFu) << 5)) != g_efb_copies.end());
+    const bool uses_efb_copy = tex0_is_efb_copy;
     const bool is_quarter_efb = (st.scissor[0] <= 2 && st.scissor[1] <= 2 &&
                                  st.scissor[2] <= kEfbWidth / 2 + 2 && st.scissor[3] <= kEfbHeight / 2 + 2);
     const bool route_hud = (g_cfg.hud_separate != 0 && st.is_hud_2d &&
@@ -3271,7 +3652,7 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
                             !uses_efb_copy && !is_quarter_efb &&
                             g_has_3d_draws && post::wanted(g_cfg) && g_hud_fbo != 0);
     if (cur_u.bump_str >= 0) {
-        const float bstr = (!st.is_hud_2d && g_cfg.bump_mapping && g_cfg.bump_strength > 0)
+        const float bstr = (!st.is_hud_2d && !(st.blend & 1u) && g_cfg.bump_mapping && g_cfg.bump_strength > 0)
                                ? (float(g_cfg.bump_strength) / 100.0f)
                                : 0.0f;
         if (ufresh || pu.bump_str != bstr) {
@@ -3290,7 +3671,8 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
                (logic == 1u && ((gt0 && op1 == 0u) || (op0 == 0u && gt1)));
     }();
     if (cur_u.cr_enable >= 0) {
-        const int cr_flags = ((is_2d_ui || g_cfg.tex_filter_3d != 0) ? 1 : 0) | (use_a2c ? 2 : 0);
+        const int cr_flags = ((!tex0_is_efb_copy && (is_2d_ui || g_cfg.tex_filter_3d != 0)) ? 1 : 0) |
+                             (use_a2c ? 2 : 0) | (is_2d_ui ? 4 : 0);
         if (ufresh || pu.cr_enable != cr_flags) {
             gl.Uniform1i(cur_u.cr_enable, cr_flags);
             pu.cr_enable = cr_flags;
@@ -3301,54 +3683,68 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         else gl.Disable(kGlSampleAlphaToCoverage);
         g_gl_cache.a2c = use_a2c;
     }
+    pu.state_gen = st.state_gen;
     pu.valid = true;
 
-    if (route_hud) {
-        gl.BindFramebuffer(GL_FRAMEBUFFER, g_hud_fbo);
-        if (!g_has_hud_draws) {
-            gl.Disable(GL_SCISSOR_TEST);
-            gl.ColorMask(1, 1, 1, 1);
-            gl.DepthMask(1);
-            gl.ClearColor(0, 0, 0, 0);
-            gl.ClearDepth(1.0);
-            gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            g_has_hud_draws = true;
-            g_gl_cache.blend = ~0u;
-            g_gl_cache.zmode = ~0u;
+    const GLuint want_fbo = route_hud ? g_hud_fbo : g_efb_fbo;
+    if (!route_hud) {
+        g_efb_resolve_dirty = true;
+        g_efb_depth_resolved = false;
+    }
+    const int fbo_scale = route_hud ? g_hud_scale : g_scale;
+    if (fresh || g_gl_cache.cur_fbo != want_fbo) {
+        gl.BindFramebuffer(GL_FRAMEBUFFER, want_fbo);
+        g_gl_cache.cur_fbo = want_fbo;
+        if (g_hud_scale != g_scale && (route_hud || !fresh)) {
+            gl.Viewport(0, 0, kEfbWidth * fbo_scale, kEfbHeight * fbo_scale);
             std::memset(g_gl_cache.scissor, 0xFF, sizeof(g_gl_cache.scissor));
         }
     }
-
-    // PE state
-    const uint32_t b = st.blend;
-    if (fresh || g_gl_cache.blend != b) {
-        if (b & 1) {
-            gl.Enable(GL_BLEND);
-            gl.BlendEquation((b >> 11) & 1 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
-            if ((b >> 11) & 1) gl.BlendFunc(GL_ONE, GL_ONE);
-            else gl.BlendFunc(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false));
-        } else {
-            gl.Disable(GL_BLEND);
-        }
-        gl.ColorMask((b >> 3) & 1, (b >> 3) & 1, (b >> 3) & 1, (b >> 4) & 1);
-        g_gl_cache.blend = b;
-    }
-    if (route_hud) {
-        const GLboolean cm = color_upd ? 1 : 0;
-        gl.ColorMask(cm, cm, cm, cm);
-        if (!color_upd || !(b & 1u)) {
-            gl.Disable(GL_BLEND);
-        } else if (is_additive) {
-            gl.Enable(GL_BLEND);
-            gl.BlendEquation(GL_FUNC_ADD);
-            gl.BlendFuncSeparate(blend_factor((b >> 8) & 7, true), GL_ONE, GL_ZERO, GL_ONE);
-        } else {
-            gl.Enable(GL_BLEND);
-            gl.BlendEquation(GL_FUNC_ADD);
-            gl.BlendFuncSeparate(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false),
-                                 GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        }
+    if (route_hud && !g_has_hud_draws) {
+        gl.Disable(GL_SCISSOR_TEST);
+        gl.ColorMask(1, 1, 1, 1);
+        gl.DepthMask(1);
+        gl.ClearColor(0, 0, 0, 0);
+        gl.ClearDepth(1.0);
+        gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        gl.Enable(GL_SCISSOR_TEST);
+        g_has_hud_draws = true;
         g_gl_cache.blend = ~0u;
+        g_gl_cache.zmode = ~0u;
+        std::memset(g_gl_cache.scissor, 0xFF, sizeof(g_gl_cache.scissor));
+    }
+
+    // PE state (bit 31 distinguishes HUD FBO blend setup from EFB blend setup so cache stays warm)
+    const uint32_t b = st.blend;
+    const uint32_t blend_key = (b & 0x7FFFFFFFu) | (route_hud ? 0x80000000u : 0u);
+    if (fresh || g_gl_cache.blend != blend_key) {
+        if (route_hud) {
+            const GLboolean cm = color_upd ? 1 : 0;
+            gl.ColorMask(cm, cm, cm, cm);
+            if (!color_upd || !(b & 1u)) {
+                gl.Disable(GL_BLEND);
+            } else if (is_additive) {
+                gl.Enable(GL_BLEND);
+                gl.BlendEquation(GL_FUNC_ADD);
+                gl.BlendFuncSeparate(blend_factor((b >> 8) & 7, true), GL_ONE, GL_ZERO, GL_ONE);
+            } else {
+                gl.Enable(GL_BLEND);
+                gl.BlendEquation(GL_FUNC_ADD);
+                gl.BlendFuncSeparate(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false),
+                                     GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            }
+        } else {
+            if (b & 1) {
+                gl.Enable(GL_BLEND);
+                gl.BlendEquation((b >> 11) & 1 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
+                if ((b >> 11) & 1) gl.BlendFunc(GL_ONE, GL_ONE);
+                else gl.BlendFunc(blend_factor((b >> 8) & 7, true), blend_factor((b >> 5) & 7, false));
+            } else {
+                gl.Disable(GL_BLEND);
+            }
+            gl.ColorMask((b >> 3) & 1, (b >> 3) & 1, (b >> 3) & 1, (b >> 4) & 1);
+        }
+        g_gl_cache.blend = blend_key;
     }
     if (fresh || g_gl_cache.zmode != st.zmode) {
         if (st.zmode & 1) {
@@ -3380,7 +3776,7 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         g_gl_cache.cull_cfg = cull_cfg;
     }
     if (fresh || std::memcmp(g_gl_cache.scissor, st.scissor, sizeof(st.scissor)) != 0) {
-        set_efb_scissor(st.scissor[0], st.scissor[1], st.scissor[2], st.scissor[3]);
+        set_efb_scissor(st.scissor[0], st.scissor[1], st.scissor[2], st.scissor[3], fbo_scale);
         std::memcpy(g_gl_cache.scissor, st.scissor, sizeof(st.scissor));
     }
     g_gl_cache.valid = true;
@@ -3391,6 +3787,8 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
             if (g_vbo_fences[g_vbo_idx]) gl.DeleteSync(g_vbo_fences[g_vbo_idx]);
             g_vbo_fences[g_vbo_idx] = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             g_vbo_idx = (g_vbo_idx + 1) & (kNumVbos - 1);
+            ++g_fdiag.vbo_wraps;
+            ++g_sdiag.vbo_wraps;
             if (g_vbo_fences[g_vbo_idx]) {
                 gl.ClientWaitSync(g_vbo_fences[g_vbo_idx], GL_SYNC_FLUSH_COMMANDS_BIT, 1'000'000'000ULL);
                 gl.DeleteSync(g_vbo_fences[g_vbo_idx]);
@@ -3415,13 +3813,14 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
         }
         g_vbo_cursor += nv;
         g_ebo_cursor += ni;
-        if (route_hud) gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
         return;
     }
     if (!g_vbo_allocated[g_vbo_idx] || !g_ebo_allocated[g_vbo_idx] || nv > kVboCapacityVerts || ni > kEboCapacityIdx ||
         g_vbo_cursor + nv > kVboCapacityVerts || g_ebo_cursor + ni > kEboCapacityIdx) {
         if (g_vbo_allocated[g_vbo_idx] && (g_vbo_cursor + nv > kVboCapacityVerts || g_ebo_cursor + ni > kEboCapacityIdx)) {
             g_vbo_idx = (g_vbo_idx + 1) & (kNumVbos - 1);
+            ++g_fdiag.vbo_wraps;
+            ++g_sdiag.vbo_wraps;
             gl.BindVertexArray(g_vaos[g_vbo_idx]);
             gl.BindBuffer(GL_ARRAY_BUFFER, g_vbos[g_vbo_idx]);
             gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ebos[g_vbo_idx]);
@@ -3444,14 +3843,23 @@ void submit_batch(WiiMemory& mem, const DrawState& st, const std::vector<Vertex>
     gl.DrawElements(GL_TRIANGLES, GLsizei(ni), GL_UNSIGNED_INT, reinterpret_cast<void*>(g_ebo_cursor * sizeof(uint32_t)));
     g_vbo_cursor += nv;
     g_ebo_cursor += ni;
-    if (route_hud) gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
 }
 
 void load_tlut(WiiMemory& mem, uint32_t src_addr, uint32_t tmem_offset, uint32_t bytes) {
     const uint8_t* src = mem.translate(src_addr, bytes);
-    if (!src) return;
-    flush_batch();
-    for (uint32_t i = 0; i < bytes; ++i) g_tmem[(tmem_offset + i) & (sizeof(g_tmem) - 1)] = src[i];
+    if (!src || bytes == 0) return;
+    constexpr uint32_t kMask = uint32_t(sizeof(g_tmem) - 1);
+    const uint32_t off = tmem_offset & kMask;
+    if (off + bytes <= sizeof(g_tmem)) {
+        if (std::memcmp(g_tmem + off, src, bytes) == 0) return;
+        flush_batch();
+        std::memcpy(g_tmem + off, src, bytes);
+    } else {
+        flush_batch();
+        const uint32_t first = uint32_t(sizeof(g_tmem)) - off;
+        std::memcpy(g_tmem + off, src, first);
+        std::memcpy(g_tmem, src + first, bytes - first);
+    }
 }
 
 // Picks up settings changed in the menu (between two frames) or controller-type hot-swap
@@ -3485,18 +3893,23 @@ void apply_config() {
     if (g_cfg.vsync != old.vsync || g_cfg.frame_gen != old.frame_gen) {
         sync_swap_interval(g_cfg.frame_gen != 0);
     }
+    log_gfx_config("cfg_changed");
 }
 
 void efb_copy(WiiMemory&, const CopyParams& cp) {
     if (!g_ready) return;
     flush_batch();
-    invalidate_gl_cache();
+    if (cp.to_xfb) invalidate_gl_cache();
     make_current();
     const int sx = cp.src_x * g_scale, sy = (kEfbHeight - cp.src_y - cp.height) * g_scale;
     const int sw = cp.width * g_scale, sh = cp.height * g_scale;
     gl.Disable(GL_SCISSOR_TEST);
     if (cp.to_xfb) {
         drain_async_xbr_uploads();
+        drain_async_hd_uploads();
+        drain_pending_mipmaps();
+        const int hsx = cp.src_x * g_hud_scale, hsy = (kEfbHeight - cp.src_y - cp.height) * g_hud_scale;
+        const int hsw = cp.width * g_hud_scale, hsh = cp.height * g_hud_scale;
         const auto t_frame_enter = std::chrono::steady_clock::now();
         uint64_t sleep_swap_ns = 0;
         ensure_gpu_query_started();
@@ -3527,7 +3940,7 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         // Low Latency Mode: 2-slot fence ring waiting on frame N-1 before frame N's post-FX/present
         static GLsync g_latency_fences[2] = {nullptr, nullptr};
         static int g_latency_slot = 0;
-        if (g_cfg.low_latency != 0 && gl.FenceSync && gl.ClientWaitSync && gl.DeleteSync) {
+        if (g_cfg.low_latency != 0 && g_cfg.frame_gen == 0 && gl.FenceSync && gl.ClientWaitSync && gl.DeleteSync) {
             const int prev_slot = g_latency_slot ^ 1;
             if (g_latency_fences[prev_slot]) {
                 const auto w0 = std::chrono::steady_clock::now();
@@ -3550,8 +3963,8 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         const int64_t now_io_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::steady_clock::now().time_since_epoch())
                                       .count();
-        const bool loading_now = (now_io_ms - g_last_dvd_io_ms.load(std::memory_order_relaxed) < 200) &&
-                                 (g_frame_batches <= 4u);
+        const bool loading_now = (now_io_ms - g_last_dvd_io_ms.load(std::memory_order_relaxed) < 300) &&
+                                 !g_has_3d_draws;
         const bool blank_now = (g_frame_batches == 0u);
         static bool s_have_prev_scene = false;
         static bool s_prev_has_3d = false;
@@ -3590,7 +4003,7 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
                               time_sec, is_night);
                 fg_active = (g_cfg.frame_gen != 0);
                 if (!fg_active && g_has_hud_draws) {
-                    post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh,
+                    post::composite_hud(g_hud_color, kEfbWidth * g_hud_scale, kEfbHeight * g_hud_scale, hsx, hsy, hsw, hsh, vx, vy, vw, vh,
                                         g_cfg.sharpness);
                 }
             } else {
@@ -3609,6 +4022,11 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         } else if (++low_tri_frames >= 30) {
             g_in_gameplay.store(false, std::memory_order_relaxed);
         }
+        const uint64_t this_frame_batches = g_frame_batches;
+        const uint64_t this_frame_tris = g_frame_tris;
+        if (this_frame_batches > g_session.peak_batches) g_session.peak_batches = this_frame_batches;
+        if (this_frame_tris > g_session.peak_tris) g_session.peak_tris = this_frame_tris;
+        if (g_tex_vram_bytes > g_session.peak_vram_bytes) g_session.peak_vram_bytes = g_tex_vram_bytes;
         g_frame_batches = 0;
         g_frame_tris = 0;
 
@@ -3625,11 +4043,11 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
                                    : g_last_final_swap_tp;
         constexpr auto kFrameStep = std::chrono::nanoseconds(16666667);
         constexpr auto kHalfStep = std::chrono::nanoseconds(8333333);
-        const bool should_pace = (turbo_speed() == 1) && (g_cur_swap_interval == 0);
+        const bool should_pace = (turbo_speed() == 1) && (g_cur_swap_interval == 0) && !loading_now;
 
         if (fg_active && post::present_interpolated(vx, vy, vw, vh, g_cfg)) {
             if (g_has_hud_draws) {
-                post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh,
+                post::composite_hud(g_hud_color, kEfbWidth * g_hud_scale, kEfbHeight * g_hud_scale, hsx, hsy, hsw, hsh, vx, vy, vw, vh,
                                     g_cfg.sharpness);
             }
             ui::draw(dw, dh);
@@ -3651,11 +4069,11 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
             }
             post::present_final(vx, vy, vw, vh);
             if (g_has_hud_draws) {
-                post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh,
+                post::composite_hud(g_hud_color, kEfbWidth * g_hud_scale, kEfbHeight * g_hud_scale, hsx, hsy, hsw, hsh, vx, vy, vw, vh,
                                     g_cfg.sharpness);
             }
         } else if (fg_active && g_has_hud_draws) {
-            post::composite_hud(g_hud_color, kEfbWidth * g_scale, kEfbHeight * g_scale, sx, sy, sw, sh, vx, vy, vw, vh,
+            post::composite_hud(g_hud_color, kEfbWidth * g_hud_scale, kEfbHeight * g_hud_scale, hsx, hsy, hsw, hsh, vx, vy, vw, vh,
                                 g_cfg.sharpness);
         }
         g_has_3d_draws = false;
@@ -3711,7 +4129,7 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
 
         const auto fsw0 = std::chrono::steady_clock::now();
         const auto final_target = pace_base + kFrameStep;
-        const bool did_final_pace = (fg_active && should_pace) || (!fg_active && g_cfg.vsync == 0 && turbo_speed() == 1);
+        const bool did_final_pace = !loading_now && ((fg_active && should_pace) || (!fg_active && g_cfg.vsync == 0 && turbo_speed() == 1));
         if (did_final_pace) pace_until(final_target);
         sdl.GL_SwapWindow(g_window);
         const auto fsw1 = std::chrono::steady_clock::now();
@@ -3723,17 +4141,92 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         ++g_presented_frames;
         ++g_frame;
 
-        if (g_cfg.low_latency != 0 && gl.FenceSync && gl.DeleteSync) {
+        if (g_cfg.low_latency != 0 && g_cfg.frame_gen == 0 && gl.FenceSync && gl.DeleteSync) {
             if (g_latency_fences[g_latency_slot]) gl.DeleteSync(g_latency_fences[g_latency_slot]);
             g_latency_fences[g_latency_slot] = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             g_latency_slot ^= 1;
         }
 
-        const uint64_t total_efb_ns =
-            uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(fsw1 - t_frame_enter).count());
-        const uint64_t work_efb_ns = (total_efb_ns > sleep_swap_ns) ? (total_efb_ns - sleep_swap_ns) : 0ULL;
-        const double frame_cpu_ms = double(g_frame_cpu_ns + work_efb_ns) * 1e-6;
+        double frame_cpu_ms = 0.0;
+        const auto t_draw_start = g_frame_has_draw_tp ? g_frame_first_draw_tp : t_frame_enter;
+        if (g_frame_cpu_ns > 0) {
+            const uint64_t total_efb_ns =
+                uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(fsw1 - t_frame_enter).count());
+            const uint64_t work_efb_ns = (total_efb_ns > sleep_swap_ns) ? (total_efb_ns - sleep_swap_ns) : 0ULL;
+            frame_cpu_ms = double(g_frame_cpu_ns + work_efb_ns) * 1e-6;
+        } else {
+            const uint64_t span_ns =
+                uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(fsw1 - t_draw_start).count());
+            const uint64_t work_ns = (span_ns > sleep_swap_ns) ? (span_ns - sleep_swap_ns) : 0ULL;
+            frame_cpu_ms = double(work_ns) * 1e-6;
+        }
+        static auto s_prev_frame_end = std::chrono::steady_clock::now();
+        const double frame_dt_ms = std::chrono::duration<double, std::milli>(fsw1 - s_prev_frame_end).count();
+        const double frame_guest_ms =
+            (t_draw_start > s_prev_frame_end)
+                ? std::chrono::duration<double, std::milli>(t_draw_start - s_prev_frame_end).count()
+                : 0.0;
+        const double frame_swap_ms = double(sleep_swap_ns) * 1e-6;
+        s_prev_frame_end = fsw1;
         g_frame_cpu_ns = 0;
+        g_frame_has_draw_tp = false;
+
+        // Track loading screen durations (>=250 ms)
+        static bool s_was_loading = false;
+        static auto s_load_t0 = std::chrono::steady_clock::now();
+        static log::DvdStats s_load_dvd0{};
+        if (loading_now && !s_was_loading) {
+            s_was_loading = true;
+            s_load_t0 = fsw1;
+            s_load_dvd0 = log::total_dvd_stats();
+        } else if (!loading_now && s_was_loading) {
+            s_was_loading = false;
+            const double load_ms = std::chrono::duration<double, std::milli>(fsw1 - s_load_t0).count();
+            if (load_ms >= 250.0) {
+                const log::DvdStats d1 = log::total_dvd_stats();
+                const uint32_t dr = d1.reads - s_load_dvd0.reads;
+                const uint32_t dm = d1.disk_misses - s_load_dvd0.disk_misses;
+                const uint64_t db = d1.bytes - s_load_dvd0.bytes;
+                const std::string lp = log::last_dvd_path();
+                std::printf("[Load] done in %.0fms | dvd=%u(%.1fMB, disk=%u) last=\"%s\"\n",
+                            load_ms, dr, double(db) / (1024.0 * 1024.0), dm, lp.c_str());
+            }
+        }
+
+        // Automatic [Spike] diagnostic on any frame stutter
+        const log::DvdStats fdvd = log::take_frame_dvd_stats();
+        const bool in_gp_now = g_in_gameplay.load(std::memory_order_relaxed);
+        const double spike_thresh = in_gp_now ? 35.0 : 80.0;
+        static int s_spikes_this_sec = 0;
+        if (g_frame > 10u && frame_dt_ms >= spike_thresh) {
+            ++g_session.spikes_total;
+            const char* cause = "OTHER";
+            if (fdvd.reads > 0 && frame_guest_ms >= 20.0) { cause = "DVD/LOAD"; ++g_session.spikes_dvd; }
+            else if (frame_guest_ms >= 20.0) { cause = "GUEST_CPU"; ++g_session.spikes_guest; }
+            else if (g_fdiag.new_tex >= 4u || g_fdiag.hd_up > 0u || g_fdiag.xbr_up > 0u || g_fdiag.mip_up > 0u) { cause = "TEX_UPLOAD"; ++g_session.spikes_tex; }
+            else if (g_fdiag.vbo_wraps >= 2u) { cause = "VBO_STALL"; ++g_session.spikes_vbo; }
+            else if (g_last_gpu_ms >= 16.5) { cause = "GPU_BOUND"; ++g_session.spikes_gpu; }
+            else if (frame_cpu_ms >= 14.0) { cause = "GX_CPU"; ++g_session.spikes_gx_cpu; }
+            else if (frame_swap_ms >= 20.0) { cause = "SWAP/VSYNC"; ++g_session.spikes_swap; }
+            else { ++g_session.spikes_other; }
+            if (s_spikes_this_sec < 5) {
+                ++s_spikes_this_sec;
+                const std::string lp = log::last_dvd_path();
+                std::printf("[Spike] frame=%llu dt=%.1fms (guest=%.1fms gx_cpu=%.1fms gpu=%.1fms swap=%.1fms) | "
+                            "cause=%s | batches=%llu tris=%llu | "
+                            "new_tex=%u hd=%u xbr=%u mip=%u efb_cp=%u res=%u vbo_w=%u evict=%u | "
+                            "dvd=%u(%lluKB,disk=%u) %s last=\"%s\"\n",
+                            static_cast<unsigned long long>(g_frame), frame_dt_ms, frame_guest_ms, frame_cpu_ms,
+                            g_last_gpu_ms, frame_swap_ms, cause,
+                            static_cast<unsigned long long>(this_frame_batches),
+                            static_cast<unsigned long long>(this_frame_tris),
+                            g_fdiag.new_tex, g_fdiag.hd_up, g_fdiag.xbr_up, g_fdiag.mip_up,
+                            g_fdiag.efb_copies, g_fdiag.msaa_resolves, g_fdiag.vbo_wraps, g_fdiag.evictions,
+                            fdvd.reads, static_cast<unsigned long long>(fdvd.bytes / 1024u), fdvd.disk_misses,
+                            loading_now ? "LOAD" : (in_gp_now ? "GP" : "UI"), lp.c_str());
+            }
+        }
+        g_fdiag = {};
 
         // Dynamic Resolution Scaling (DRS): proactive 60 FPS lock across any GPU (steps MSAA then EFB scale)
         static int drs_over_cnt = 0;
@@ -3799,10 +4292,12 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
         static auto fps_start = std::chrono::steady_clock::now();
         static uint64_t fps_frames = 0;
         static uint64_t title_p0 = 0;
-        static double s_cpu_ms_sum = 0.0, s_gpu_ms_sum = 0.0;
+        static double s_cpu_ms_sum = 0.0, s_gpu_ms_sum = 0.0, s_guest_ms_sum = 0.0, s_swap_ms_sum = 0.0;
         static uint64_t s_perf_samples = 0;
         s_cpu_ms_sum += frame_cpu_ms;
         s_gpu_ms_sum += g_last_gpu_ms;
+        s_guest_ms_sum += frame_guest_ms;
+        s_swap_ms_sum += frame_swap_ms;
         ++s_perf_samples;
         ++fps_frames;
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - fps_start).count();
@@ -3813,22 +4308,47 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
             const double present_fps = double(dp_title) / secs;
             const double avg_cpu_ms = s_perf_samples > 0 ? (s_cpu_ms_sum / double(s_perf_samples)) : 0.0;
             const double avg_gpu_ms = s_perf_samples > 0 ? (s_gpu_ms_sum / double(s_perf_samples)) : 0.0;
-            double p99_ms = 0.0;
+            const double avg_guest_ms = s_perf_samples > 0 ? (s_guest_ms_sum / double(s_perf_samples)) : 0.0;
+            const double avg_swap_ms = s_perf_samples > 0 ? (s_swap_ms_sum / double(s_perf_samples)) : 0.0;
+            double p50_ms = 0.0, p99_ms = 0.0, max_ms = 0.0;
             if (!s_swap_ms_samples.empty()) {
                 std::sort(s_swap_ms_samples.begin(), s_swap_ms_samples.end());
+                p50_ms = s_swap_ms_samples[s_swap_ms_samples.size() / 2];
                 const size_t p99_idx = std::min(s_swap_ms_samples.size() - 1,
                                                 size_t(double(s_swap_ms_samples.size()) * 0.99));
                 p99_ms = s_swap_ms_samples[p99_idx];
+                max_ms = s_swap_ms_samples.back();
                 s_swap_ms_samples.clear();
             }
             s_cpu_ms_sum = 0.0;
             s_gpu_ms_sum = 0.0;
+            s_guest_ms_sum = 0.0;
+            s_swap_ms_sum = 0.0;
             s_perf_samples = 0;
+            s_spikes_this_sec = 0;
 
+            if (in_gp_now && fps_frames > 0) {
+                ++g_session.gp_secs;
+                g_session.gp_fps_sum += game_fps;
+                if (game_fps >= 59.0) ++g_session.gp_secs_ge59;
+                if (game_fps < g_session.gp_min_fps) g_session.gp_min_fps = game_fps;
+            }
+            if (gl.GetError) {
+                const GLenum err = gl.GetError();
+                if (err != 0u) {
+                    ++g_session.gl_errors;
+                    std::printf("[GL-ERR] 0x%04X at frame=%llu\n", unsigned(err), static_cast<unsigned long long>(g_frame));
+                }
+            }
+
+            static std::string s_last_title;
             char title[128];
-            std::snprintf(title, sizeof(title), "Sonic Unleashed (Wii) Recompiled  |  %.1f FPS%s", present_fps,
+            std::snprintf(title, sizeof(title), "Sonic Unleashed (Wii) Recompiled  |  %.0f FPS%s", present_fps,
                           g_pad ? "  |  Pad OK" : "");
-            if (sdl.SetWindowTitle) sdl.SetWindowTitle(g_window, title);
+            if (sdl.SetWindowTitle && s_last_title != title) {
+                sdl.SetWindowTitle(g_window, title);
+                s_last_title = title;
+            }
             static const bool show = std::getenv("SWA_SHOW_FPS") != nullptr;
             if (show) std::cout << "[GX] game=" << game_fps << " FPS | present=" << present_fps << " FPS\n";
             static uint64_t perf_sec_ticks = 0;
@@ -3852,25 +4372,40 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
                 std::fflush(s_perf_log);
             }
 
-            if (fps_frames > 0 && (game_fps < 55.0 || (perf_sec_ticks % 5u) == 0u)) {
+            const log::DvdStats sdvd = log::take_sec_dvd_stats();
+            if (fps_frames > 0 && (game_fps < 58.0 || p99_ms > 35.0 || (perf_sec_ticks % 5u) == 0u)) {
                 const uint64_t fast1 = g_perf_prog[PROG_FAST1] + g_perf_prog[PROG_FAST1_EZ] +
-                                       g_perf_prog[PROG_FAST1_NF] + g_perf_prog[PROG_FAST1_EZ_NF] +
-                                       g_perf_prog[PROG_FAST2] + g_perf_prog[PROG_FAST2_EZ] +
+                                       g_perf_prog[PROG_FAST1_NF] + g_perf_prog[PROG_FAST1_EZ_NF];
+                const uint64_t fast2 = g_perf_prog[PROG_FAST2] + g_perf_prog[PROG_FAST2_EZ] +
                                        g_perf_prog[PROG_FAST2_NF] + g_perf_prog[PROG_FAST2_EZ_NF];
                 const uint64_t noind = g_perf_prog[PROG_NOIND] + g_perf_prog[PROG_NOIND_EZ] +
                                        g_perf_prog[PROG_NOIND_NF] + g_perf_prog[PROG_NOIND_EZ_NF];
                 const uint64_t full = g_perf_prog[PROG_FULL] + g_perf_prog[PROG_FULL_EZ];
-                std::printf("[Perf] game=%.1f present=%.1f FPS | cpu=%.2fms gpu=%.2fms p99=%.2fms | fg=%d vsync=%d | frame=%llu | batches/f=%llu tris/f=%llu | fast1=%llu noind=%llu full=%llu | tex=%zu | efb=x%d msaa=%d\n",
-                            game_fps, present_fps, avg_cpu_ms, avg_gpu_ms, p99_ms,
+                std::printf("[Perf] game=%.1f present=%.1f FPS | cpu=%.2fms gpu=%.2fms guest=%.2fms swap=%.2fms | "
+                            "p50=%.1f p99=%.1f max=%.1fms | fg=%d vsync=%d | frame=%llu | "
+                            "batches/f=%llu tris/f=%llu (f1=%llu f2=%llu ni=%llu fl=%llu) | "
+                            "efb_cp=%.1f/f res=%.1f/f vbo_w=%u | "
+                            "tex=%zu(%.1fMB,+%u) hd=%u xbr=%u mip=%u | "
+                            "dvd=%u(%lluKB,disk=%u) | efb=x%d msaa=%d hdr=%d\n",
+                            game_fps, present_fps, avg_cpu_ms, avg_gpu_ms, avg_guest_ms, avg_swap_ms,
+                            p50_ms, p99_ms, max_ms,
                             fg_active ? 1 : 0, g_cur_swap_interval,
                             static_cast<unsigned long long>(g_frame),
                             static_cast<unsigned long long>(g_perf_batches / fps_frames),
                             static_cast<unsigned long long>(g_perf_tris / fps_frames),
                             static_cast<unsigned long long>(fast1),
+                            static_cast<unsigned long long>(fast2),
                             static_cast<unsigned long long>(noind),
                             static_cast<unsigned long long>(full),
-                            g_textures.size(), g_scale, g_samples);
+                            double(g_sdiag.efb_copies) / double(fps_frames),
+                            double(g_sdiag.msaa_resolves) / double(fps_frames),
+                            g_sdiag.vbo_wraps,
+                            g_textures.size(), double(g_tex_vram_bytes) / (1024.0 * 1024.0), g_sdiag.new_tex,
+                            g_sdiag.hd_up, g_sdiag.xbr_up, g_sdiag.mip_up,
+                            sdvd.reads, static_cast<unsigned long long>(sdvd.bytes / 1024u), sdvd.disk_misses,
+                            g_scale, g_samples, g_efb_hdr ? 1 : 0);
             }
+            g_sdiag = {};
             g_perf_batches = 0;
             g_perf_tris = 0;
             for (auto& c : g_perf_prog) c = 0;
@@ -3878,32 +4413,50 @@ void efb_copy(WiiMemory&, const CopyParams& cp) {
             fps_frames = 0;
         }
     } else {
+        ++g_fdiag.efb_copies;
+        ++g_sdiag.efb_copies;
         const int tw = cp.half_scale ? cp.width / 2 : cp.width, th = cp.half_scale ? cp.height / 2 : cp.height;
+        const int copy_scale = std::min(g_scale, 2);
+        const bool existed = (g_efb_copies.find(cp.dest_addr) != g_efb_copies.end());
         EfbCopyTexture& t = g_efb_copies[cp.dest_addr];
+        if (!existed) rebuild_efb_copies_flat();
         t.last_frame = g_frame;
-        if (!t.id || t.w != tw || t.h != th || t.scale != g_scale || t.hdr != g_efb_hdr) {
+        if (!t.id || t.w != tw || t.h != th || t.scale != copy_scale || t.hdr != g_efb_hdr) {
             if (t.id) gl.DeleteTextures(1, &t.id);
-            t.id = make_texture(tw * g_scale, th * g_scale, g_efb_hdr ? GL_RGBA16F : GL_RGBA8, GL_RGBA,
+            t.id = make_texture(tw * copy_scale, th * copy_scale, g_efb_hdr ? GL_RGBA16F : GL_RGBA8, GL_RGBA,
                                 g_efb_hdr ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE);
+            if (!t.fbo) gl.GenFramebuffers(1, &t.fbo);
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+            gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
             t.w = tw;
             t.h = th;
-            t.scale = g_scale;
+            t.scale = copy_scale;
             t.hdr = g_efb_hdr;
+            t.sampler.valid = false;
+            g_gl_cache.bound_tex[g_gl_cache.active_unit >= 0 ? g_gl_cache.active_unit : 0] = 0;
         }
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, efb_read_fbo(sx, sy, sw, sh, false));
-        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, g_copy_fbo);
-        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
         // GX textures are top-down, GL textures bottom-up: flip while copying
-        gl.BlitFramebuffer(sx, sy, sx + sw, sy + sh, 0, th * g_scale, tw * g_scale, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        gl.BlitFramebuffer(sx, sy, sx + sw, sy + sh, 0, th * copy_scale, tw * copy_scale, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        g_gl_cache.cur_fbo = 0;
+        std::memset(g_gl_cache.scissor, 0xFF, sizeof(g_gl_cache.scissor));
+        if (!cp.clear) gl.Enable(GL_SCISSOR_TEST);
         // Any 2D draw prior to an intermediate EFB copy (bloom/blur/glare prep) is not the final HUD
         g_has_hud_draws = false;
     }
     if (cp.clear) {
         gl.BindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
+        g_gl_cache.cur_fbo = 0;
         gl.Enable(GL_SCISSOR_TEST);
         set_efb_scissor(cp.src_x, cp.src_y, cp.src_x + cp.width, cp.src_y + cp.height);
+        std::memset(g_gl_cache.scissor, 0xFF, sizeof(g_gl_cache.scissor));
         gl.ColorMask(cp.color_update, cp.color_update, cp.color_update, cp.alpha_update);
         gl.DepthMask(cp.z_update);
+        g_gl_cache.blend = ~0u;
+        g_gl_cache.zmode = ~0u;
+        g_efb_resolve_dirty = true;
+        g_efb_depth_resolved = false;
         gl.ClearColor(float(cp.clear_ar & 255) / 255.0f, float((cp.clear_gb >> 8) & 255) / 255.0f,
                       float(cp.clear_gb & 255) / 255.0f, float((cp.clear_ar >> 8) & 255) / 255.0f);
         gl.ClearDepth(double(cp.clear_z & 0xFFFFFF) / 16777215.0);
@@ -4015,6 +4568,7 @@ bool pump_events() {
             }
         }
     }
+    if (g_quit) log_session_summary();
     return !g_quit;
 }
 
