@@ -268,52 +268,49 @@ private:
             if (ext.sets_werehog) gxgl::set_werehog(ext.werehog_val, ext.stage_tag);
         }
         if (ram_budget_ == 0) ram_budget_ = detect_ram_cache_budget();
-        constexpr uint64_t kMaxCacheableFile = 128ULL * 1024u * 1024u;
-        if (ext.size > 0 && ext.size <= kMaxCacheableFile && ext.size <= ram_budget_) {
-            auto it = ram_cache_.find(ext_idx);
-            if (it == ram_cache_.end()) {
+        constexpr uint64_t kBlockSize = 256ULL * 1024u;  // 256 KB blocks: zero stall on large archive header reads
+        const size_t max_blocks = std::max<size_t>(256u, ram_budget_ / kBlockSize);
+        uint32_t done = 0;
+        while (done < len) {
+            const uint64_t cur_off = rel_off + done;
+            if (cur_off >= ext.size) {
+                std::memset(dst + done, 0, len - done);
+                break;
+            }
+            const uint64_t blk_idx = cur_off / kBlockSize;
+            const uint64_t blk_off = cur_off % kBlockSize;
+            const uint64_t blk_start = blk_idx * kBlockSize;
+            const size_t blk_len = size_t(std::min<uint64_t>(kBlockSize, ext.size - blk_start));
+            const uint64_t key = (uint64_t(ext_idx) << 28) | blk_idx;
+            auto it = block_cache_.find(key);
+            if (it == block_cache_.end()) {
                 const int fd = open_fd(ext_idx);
                 if (fd < 0) return false;
-                while (ram_used_ + ext.size > ram_budget_ && !ram_cache_.empty()) {
-                    auto victim = ram_cache_.begin();
-                    for (auto cur = ram_cache_.begin(); cur != ram_cache_.end(); ++cur)
+                if (block_cache_.size() >= max_blocks) {
+                    // Evict oldest block when over budget (rare on 16-32 GB RAM)
+                    auto victim = block_cache_.begin();
+                    for (auto cur = block_cache_.begin(); cur != block_cache_.end(); ++cur)
                         if (cur->second.used < victim->second.used) victim = cur;
-                    ram_used_ -= victim->second.data.size();
-                    ram_cache_.erase(victim);
+                    block_cache_.erase(victim);
                 }
                 RamEntry entry;
-                entry.data.resize(size_t(ext.size));
+                entry.data.resize(blk_len);
                 size_t got = 0;
-                while (got < entry.data.size()) {
-                    const ssize_t r = ::pread(fd, entry.data.data() + got, entry.data.size() - got, off_t(got));
+                while (got < blk_len) {
+                    const ssize_t r = ::pread(fd, entry.data.data() + got, blk_len - got, off_t(blk_start + got));
                     if (r <= 0) break;
                     got += size_t(r);
                 }
+                if (got < blk_len) std::memset(entry.data.data() + got, 0, blk_len - got);
                 entry.used = ++ram_tick_;
-                ram_used_ += entry.data.size();
-                it = ram_cache_.emplace(ext_idx, std::move(entry)).first;
+                it = block_cache_.emplace(key, std::move(entry)).first;
             } else {
                 it->second.used = ++ram_tick_;
             }
-            const auto& buf = it->second.data;
-            if (rel_off < buf.size()) {
-                const size_t avail = std::min<size_t>(len, buf.size() - size_t(rel_off));
-                std::memcpy(dst, buf.data() + rel_off, avail);
-                if (avail < len) std::memset(dst + avail, 0, len - avail);
-            } else {
-                std::memset(dst, 0, len);
-            }
-            return true;
+            const size_t take = std::min<size_t>(len - done, blk_len - size_t(blk_off));
+            std::memcpy(dst + done, it->second.data.data() + blk_off, take);
+            done += uint32_t(take);
         }
-        const int fd = open_fd(ext_idx);
-        if (fd < 0) return false;
-        size_t got = 0;
-        while (got < len) {
-            const ssize_t r = ::pread(fd, dst + got, len - got, off_t(rel_off + got));
-            if (r <= 0) break;
-            got += size_t(r);
-        }
-        if (got < len) std::memset(dst + got, 0, len - got);
         return true;
     }
 
@@ -332,8 +329,7 @@ private:
     std::vector<Extent> extents_;
     std::array<OpenSlot, 32> open_cache_{};
     uint64_t open_tick_ = 0;
-    std::unordered_map<size_t, RamEntry> ram_cache_;
-    size_t ram_used_ = 0;
+    std::unordered_map<uint64_t, RamEntry> block_cache_;
     size_t ram_budget_ = 0;
     uint64_t ram_tick_ = 0;
     size_t last_extent_idx_ = SIZE_MAX;

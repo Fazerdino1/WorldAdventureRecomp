@@ -1193,28 +1193,15 @@ void decode_texture(const uint8_t* src, uint32_t fmt, int w, int h, uint32_t tlu
 }
 
 uint64_t hash_bytes(const uint8_t* p, size_t n) {
-    auto wymix = [](uint64_t a, uint64_t b) -> uint64_t {
-        const __uint128_t r = __uint128_t(a) * __uint128_t(b);
-        return uint64_t(r) ^ uint64_t(r >> 64);
-    };
-    uint64_t h = 0xA0761D6478BD642FULL ^ uint64_t(n);
+    uint64_t h = 1469598103934665603ULL;
     size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        uint64_t v0, v1;
-        std::memcpy(&v0, p + i, 8);
-        std::memcpy(&v1, p + i + 8, 8);
-        h = wymix(h ^ v0, 0xE7037ED1A0B428DBULL ^ v1);
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * 1099511628211ULL;
     }
-    if (i + 8 <= n) {
-        uint64_t v0;
-        std::memcpy(&v0, p + i, 8);
-        h = wymix(h ^ v0, 0x8EBC6AF09C88C6E3ULL);
-        i += 8;
-    }
-    uint64_t tail = 0;
-    for (size_t k = 0; i < n; ++i, ++k) tail |= uint64_t(p[i]) << (k * 8);
-    if (n & 7u) h = wymix(h ^ tail, 0x589965CC75374CC3ULL);
-    return wymix(h, 0x1D8E4E27C47D124FULL);
+    for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
+    return h;
 }
 
 // Fast per-frame change detector for large textures (avoids hashing tens of MB every frame)
@@ -2076,9 +2063,8 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     }
     size_t uploaded_vram = 0;
     int final_w = w, final_h = h;
-    const bool want_gen_mips = !is_2d_ui && (levels == 1 && g_cfg.mipmaps == 2 && w > 1 && h > 1);
-    const bool use_s3tc = (fmt == 14u && g_has_s3tc && (w & 3) == 0 && (h & 3) == 0 && dump_hh == 0 && !is_2d_ui && !want_gen_mips);
-    const bool sanitize_alpha = need_ui_sanitize || (!ct.dynamic && (fmt == 2u || fmt == 3u || fmt == 5u || fmt == 6u || fmt == 8u || fmt == 9u || fmt == 14u));
+    const bool use_s3tc = (fmt == 14u && g_has_s3tc && (w & 3) == 0 && (h & 3) == 0 && dump_hh == 0 && !is_2d_ui);
+    const bool sanitize_alpha = need_ui_sanitize;
     if (do_ui_upscale && dump_hh == 0) {
         static std::vector<uint32_t> decode_buf, decode_scratch;
         decode_texture(src, fmt, w, h, tlut_fmt, tlut_off, decode_buf, decode_scratch);
@@ -2253,7 +2239,7 @@ BoundTexture bind_texture(WiiMemory& mem, const TexBinding& tb, int unit, bool i
     ct.w = final_w;
     ct.h = final_h;
     ct.levels = levels;
-    ct.generated = !is_2d_ui && (levels == 1 && g_cfg.mipmaps == 2 && final_w > 1 && final_h > 1);
+    ct.generated = !is_2d_ui && !use_s3tc && (levels == 1 && g_cfg.mipmaps == 2 && final_w > 1 && final_h > 1);
     if (ct.generated) {
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
         gl.GenerateMipmap(GL_TEXTURE_2D);
@@ -2386,8 +2372,7 @@ void sync_swap_interval(bool fg_active) {
     if (fg_active && g_cfg.vsync != 0) {
         const int hz = active_refresh_hz();
         if (hz >= 115 && hz < 135 && g_tear_supported != 0) want = -1;
-        else if (hz >= 100) want = 0;
-        else want = 1;  // keep V-Sync on 60 Hz monitors to avoid screen tearing
+        else want = 0;  // required so Frame Gen's 2 swaps/frame don't halve speed to 30 FPS on 60 Hz monitors
     }
     if (want == g_cur_swap_interval) return;
     if (want == -1) {
